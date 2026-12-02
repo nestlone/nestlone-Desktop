@@ -347,6 +347,7 @@ void CheckDue() {
     LayoutReminder(popup,work);
     BOOL animations=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animations,0);
     SetLayeredWindowAttributes(popup,0,animations?220:255,LWA_ALPHA);
+    if(animations)SetWindowPos(popup,nullptr,reminder.targetX,reminder.targetY-Px(8),0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
     ShowWindow(popup,SW_SHOWNOACTIVATE);
     if(animations){reminder.animationStart=GetTickCount64();SetTimer(popup,2,16,nullptr);}
 }
