@@ -1,6 +1,8 @@
 #include "Todo.h"
 #include "BoxModel.h"
 #include <commctrl.h>
+#include <windowsx.h>
+#include <gdiplus.h>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +22,26 @@ HWND scheduler=nullptr,page=nullptr,popup=nullptr;
 HFONT uiFont=nullptr;
 int editing=-1, reminding=-1;
 bool refreshing=false;
+struct ReminderView {
+    HFONT label=nullptr,body=nullptr,smallFont=nullptr;
+    RECT content{},work{};
+    int width=440,height=220,textHeight=0,scroll=0,queued=0;
+    int dragY=-1,dragScroll=0;
+    UINT dpi=96;
+    ULONGLONG animationStart=0;
+    int targetX=0,targetY=0;
+} reminder;
+int Px(int value) {return MulDiv(value,static_cast<int>(reminder.dpi),96);}
+void ReleaseReminderFonts() {
+    for(HFONT font:{reminder.label,reminder.body,reminder.smallFont})if(font)DeleteObject(font);
+    reminder.label=reminder.body=reminder.smallFont=nullptr;
+}
+int PendingReminderCount(uint64_t now) {
+    int count=0;
+    for(size_t i=0;i<tasks.size();++i)
+        if(static_cast<int>(i)!=reminding&&!tasks[i].completed&&!tasks[i].acknowledged&&tasks[i].due&&tasks[i].due<=now)++count;
+    return count;
+}
 #ifdef DESKBOX_TESTING
 std::filesystem::path testStore;
 #endif
@@ -135,47 +157,198 @@ bool Dismiss(bool complete) {
     if(!Store()){tasks[reminding]=std::move(previous);Error(popup);return false;}
     reminding=-1;Refresh();return true;
 }
+void Rounded(HDC dc,RECT rect,int radius,COLORREF fill,COLORREF border) {
+    Gdiplus::Graphics graphics(dc);graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    const float x=static_cast<float>(rect.left)+0.5f,y=static_cast<float>(rect.top)+0.5f;
+    const float w=static_cast<float>(rect.right-rect.left)-1,h=static_cast<float>(rect.bottom-rect.top)-1;
+    const float d=static_cast<float>((std::min)(radius*2,static_cast<int>((std::min)(rect.right-rect.left-1,rect.bottom-rect.top-1))));
+    Gdiplus::GraphicsPath path;
+    path.AddArc(x,y,d,d,180,90);path.AddArc(x+w-d,y,d,d,270,90);
+    path.AddArc(x+w-d,y+h-d,d,d,0,90);path.AddArc(x,y+h-d,d,d,90,90);path.CloseFigure();
+    auto color=[](COLORREF value){return Gdiplus::Color(255,GetRValue(value),GetGValue(value),GetBValue(value));};
+    Gdiplus::SolidBrush brush(color(fill));graphics.FillPath(&brush,&path);
+    Gdiplus::Pen pen(color(border));graphics.DrawPath(&pen,&path);
+}
+void Label(HDC dc,const std::wstring& text,RECT rect,HFONT font,COLORREF color,UINT flags=DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX) {
+    auto old=SelectObject(dc,font);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,color);
+    DrawTextW(dc,text.c_str(),static_cast<int>(text.size()),&rect,flags);SelectObject(dc,old);
+}
+RECT ScrollTrack() {
+    return {reminder.width-Px(14),reminder.content.top,reminder.width-Px(11),reminder.content.bottom};
+}
+RECT ScrollThumb() {
+    RECT thumb=ScrollTrack();const int visible=reminder.content.bottom-reminder.content.top;
+    const int thumbHeight=(std::max)(Px(22),MulDiv(visible,visible,(std::max)(1,reminder.textHeight)));
+    thumb.top+=MulDiv(reminder.scroll,visible-thumbHeight,(std::max)(1,reminder.textHeight-visible));
+    thumb.bottom=thumb.top+thumbHeight;return thumb;
+}
+void ScrollReminder(int pixels) {
+    const int maxScroll=(std::max)(0,reminder.textHeight-static_cast<int>(reminder.content.bottom-reminder.content.top));
+    const int updated=std::clamp(reminder.scroll+pixels,0,maxScroll);
+    if(updated==reminder.scroll)return;
+    reminder.scroll=updated;RECT dirty{Px(20),reminder.content.top,reminder.width-Px(8),reminder.content.bottom};
+    InvalidateRect(popup,&dirty,FALSE);
+}
+void PaintReminder(HDC target) {
+    if(reminding<0)return;
+    const int w=reminder.width,h=reminder.height;
+    HDC dc=CreateCompatibleDC(target);HBITMAP bitmap=CreateCompatibleBitmap(target,w,h);
+    if(!dc||!bitmap){if(dc)DeleteDC(dc);if(bitmap)DeleteObject(bitmap);return;}
+    auto old=SelectObject(dc,bitmap);
+    RECT all{0,0,w,h};FillRect(dc,&all,static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    Rounded(dc,all,Px(16),RGB(255,255,255),RGB(222,224,227));
+    RECT badge{Px(24),Px(21),Px(48),Px(45)};
+    Rounded(dc,badge,Px(8),RGB(245,245,246),RGB(245,245,246));
+    {
+        Gdiplus::Graphics g(dc);g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::Pen pen(Gdiplus::Color(255,65,65,68),1.4f*reminder.dpi/96);
+        g.DrawEllipse(&pen,static_cast<float>(Px(30)),static_cast<float>(Px(27)),static_cast<float>(Px(12)),static_cast<float>(Px(12)));
+        g.DrawLine(&pen,Px(36),Px(30),Px(36),Px(34));g.DrawLine(&pen,Px(36),Px(34),Px(39),Px(34));
+    }
+    Label(dc,L"待办提醒",{Px(58),Px(21),Px(150),Px(45)},reminder.label,RGB(90,90,95));
+    if(reminder.queued)Label(dc,L"还有 "+std::to_wstring(reminder.queued)+L" 条待处理",
+        {Px(152),Px(21),w-Px(64),Px(45)},reminder.smallFont,RGB(125,125,130),DT_RIGHT|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
+    const int saved=SaveDC(dc);IntersectClipRect(dc,reminder.content.left,reminder.content.top,reminder.content.right,reminder.content.bottom);
+    RECT body=reminder.content;body.top-=reminder.scroll;body.bottom=body.top+reminder.textHeight;
+    Label(dc,tasks[reminding].text,body,reminder.body,RGB(27,27,30),DT_WORDBREAK|DT_EDITCONTROL|DT_NOPREFIX);
+    RestoreDC(dc,saved);
+    if(reminder.textHeight>reminder.content.bottom-reminder.content.top) {
+        RECT track=ScrollTrack();SetDCBrushColor(dc,RGB(245,245,246));FillRect(dc,&track,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        RECT thumb=ScrollThumb();SetDCBrushColor(dc,RGB(185,185,190));FillRect(dc,&thumb,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    }
+    Label(dc,DueLabel(tasks[reminding].due),{Px(24),reminder.content.bottom+Px(12),w-Px(24),reminder.content.bottom+Px(34)},
+        reminder.smallFont,RGB(125,125,130));
+    BitBlt(target,0,0,w,h,dc,0,0,SRCCOPY);SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
+}
+LRESULT CALLBACK ReminderButtonProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR) {
+    if(msg==WM_MOUSEMOVE) {
+        TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};TrackMouseEvent(&track);
+        InvalidateRect(hwnd,nullptr,FALSE);
+    } else if(msg==WM_MOUSELEAVE||msg==WM_SETFOCUS||msg==WM_KILLFOCUS)InvalidateRect(hwnd,nullptr,FALSE);
+    else if(msg==WM_NCDESTROY)RemoveWindowSubclass(hwnd,ReminderButtonProc,1);
+    return DefSubclassProc(hwnd,msg,wp,lp);
+}
+void DrawReminderButton(const DRAWITEMSTRUCT& item) {
+    const bool close=item.CtlID==2,primary=item.CtlID==1,pressed=(item.itemState&ODS_SELECTED)!=0;
+    POINT cursor{};GetCursorPos(&cursor);ScreenToClient(item.hwndItem,&cursor);
+    const bool hover=PtInRect(&item.rcItem,cursor)!=FALSE;
+    const COLORREF fill=primary?(pressed?RGB(55,55,60):hover?RGB(42,42,46):RGB(26,26,29)):
+        pressed?RGB(229,229,232):hover?RGB(239,239,242):close?RGB(255,255,255):RGB(246,246,248);
+    FillRect(item.hDC,&item.rcItem,static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    Rounded(item.hDC,item.rcItem,Px(close?8:10),fill,primary?fill:close?fill:RGB(233,233,236));
+    if(close) {
+        Gdiplus::Graphics g(item.hDC);g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::Pen pen(Gdiplus::Color(255,110,110,116),1.5f*reminder.dpi/96);
+        const int x=(item.rcItem.right-item.rcItem.left)/2,y=(item.rcItem.bottom-item.rcItem.top)/2,r=Px(4);
+        g.DrawLine(&pen,x-r,y-r,x+r,y+r);g.DrawLine(&pen,x+r,y-r,x-r,y+r);
+    } else {
+        wchar_t text[32]{};GetWindowTextW(item.hwndItem,text,32);
+        Label(item.hDC,text,item.rcItem,reminder.label,primary?RGB(255,255,255):RGB(80,80,86),DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+    }
+    if(item.itemState&ODS_FOCUS){RECT focus=item.rcItem;InflateRect(&focus,-Px(4),-Px(4));DrawFocusRect(item.hDC,&focus);}
+}
+void LayoutReminder(HWND hwnd,RECT work) {
+    reminder.work=work;reminder.dpi=GetDpiForWindow(hwnd);if(!reminder.dpi)reminder.dpi=96;
+    ReleaseReminderFonts();
+    auto font=[](int size,int weight){return CreateFontW(-Px(size),0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");};
+    reminder.label=font(13,FW_MEDIUM);reminder.body=font(18,FW_MEDIUM);reminder.smallFont=font(12,FW_NORMAL);
+    reminder.width=(std::min)(Px(440),static_cast<int>(work.right-work.left)-Px(24));
+    reminder.content={Px(24),Px(64),reminder.width-Px(24),0};
+    HDC dc=GetDC(hwnd);auto old=SelectObject(dc,reminder.body);
+    RECT measure{0,0,reminder.content.right-reminder.content.left,0};
+    DrawTextW(dc,tasks[reminding].text.c_str(),-1,&measure,DT_CALCRECT|DT_WORDBREAK|DT_EDITCONTROL|DT_NOPREFIX);
+    SelectObject(dc,old);ReleaseDC(hwnd,dc);
+    reminder.textHeight=measure.bottom;
+    const int maxBody=(std::max)(Px(28),(std::min)(Px(144),static_cast<int>(work.bottom-work.top)-Px(210)));
+    reminder.content.bottom=reminder.content.top+std::clamp(reminder.textHeight,Px(28),maxBody);
+    reminder.height=reminder.content.bottom+Px(112);
+    reminder.scroll=std::clamp(reminder.scroll,0,(std::max)(0,reminder.textHeight-static_cast<int>(reminder.content.bottom-reminder.content.top)));
+    reminder.targetX=work.left+(work.right-work.left-reminder.width)/2;reminder.targetY=work.top+Px(20);
+    SetWindowPos(hwnd,nullptr,reminder.targetX,reminder.targetY,reminder.width,reminder.height,SWP_NOZORDER|SWP_NOACTIVATE);
+    HRGN region=CreateRoundRectRgn(0,0,reminder.width+1,reminder.height+1,Px(32),Px(32));
+    if(!SetWindowRgn(hwnd,region,TRUE))DeleteObject(region);
+    const int footer=reminder.height-Px(56);
+    SetWindowPos(GetDlgItem(hwnd,2),nullptr,reminder.width-Px(48),Px(17),Px(30),Px(30),SWP_NOZORDER|SWP_NOACTIVATE);
+    SetWindowPos(GetDlgItem(hwnd,3),nullptr,Px(24),footer,Px(104),Px(36),SWP_NOZORDER|SWP_NOACTIVATE);
+    SetWindowPos(GetDlgItem(hwnd,1),nullptr,reminder.width-Px(120),footer,Px(96),Px(36),SWP_NOZORDER|SWP_NOACTIVATE);
+    InvalidateRect(hwnd,nullptr,FALSE);
+}
 LRESULT CALLBACK ReminderProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
-    if(msg==WM_COMMAND&&(LOWORD(wp)==1||LOWORD(wp)==2)) {
+    if(msg==WM_COMMAND&&LOWORD(wp)>=1&&LOWORD(wp)<=3) {
         if(Dismiss(LOWORD(wp)==1))DestroyWindow(hwnd);return 0;
     }
     if(msg==WM_CLOSE){if(Dismiss(false))DestroyWindow(hwnd);return 0;}
-    if(msg==WM_DESTROY){popup=nullptr;PostMessageW(scheduler,WM_APP,0,0);return 0;}
-    if(msg==WM_CTLCOLORSTATIC){SetBkColor(reinterpret_cast<HDC>(wp),RGB(255,255,255));return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));}
+    if(msg==WM_DRAWITEM){DrawReminderButton(*reinterpret_cast<DRAWITEMSTRUCT*>(lp));return TRUE;}
+    if(msg==WM_ERASEBKGND)return 1;
+    if(msg==WM_PAINT){PAINTSTRUCT ps{};HDC dc=BeginPaint(hwnd,&ps);PaintReminder(dc);EndPaint(hwnd,&ps);return 0;}
+    if(msg==WM_PRINTCLIENT){PaintReminder(reinterpret_cast<HDC>(wp));return 0;}
+    if(msg==WM_MOUSEWHEEL){ScrollReminder(-GET_WHEEL_DELTA_WPARAM(wp)*Px(60)/WHEEL_DELTA);return 0;}
+    if(msg==WM_KEYDOWN) {
+        if(wp==VK_DOWN||wp==VK_NEXT)ScrollReminder(Px(wp==VK_DOWN?24:100));
+        else if(wp==VK_UP||wp==VK_PRIOR)ScrollReminder(-Px(wp==VK_UP?24:100));
+        return 0;
+    }
+    if(msg==WM_LBUTTONDOWN&&reminder.textHeight>reminder.content.bottom-reminder.content.top) {
+        RECT hit=ScrollTrack();InflateRect(&hit,Px(6),0);POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        if(PtInRect(&hit,point)) {
+            RECT thumb=ScrollThumb();if(point.y<thumb.top)ScrollReminder(-Px(100));else if(point.y>thumb.bottom)ScrollReminder(Px(100));
+            reminder.dragY=point.y;reminder.dragScroll=reminder.scroll;SetCapture(hwnd);return 0;
+        }
+    }
+    if(msg==WM_MOUSEMOVE&&GetCapture()==hwnd&&reminder.dragY>=0) {
+        RECT thumb=ScrollThumb();const int visible=reminder.content.bottom-reminder.content.top;
+        const int target=reminder.dragScroll+MulDiv(GET_Y_LPARAM(lp)-reminder.dragY,reminder.textHeight-visible,(std::max)(1,visible-static_cast<int>(thumb.bottom-thumb.top)));
+        ScrollReminder(target-reminder.scroll);return 0;
+    }
+    if(msg==WM_LBUTTONUP&&GetCapture()==hwnd){ReleaseCapture();reminder.dragY=-1;return 0;}
+    if(msg==WM_CAPTURECHANGED){reminder.dragY=-1;return 0;}
+    if(msg==WM_TIMER&&wp==2) {
+        const double t=(std::min)(1.0,static_cast<double>(GetTickCount64()-reminder.animationStart)/180.0);
+        const double eased=1-(1-t)*(1-t)*(1-t);
+        SetLayeredWindowAttributes(hwnd,0,static_cast<BYTE>(220+35*eased),LWA_ALPHA);
+        SetWindowPos(hwnd,nullptr,reminder.targetX,reminder.targetY-Px(static_cast<int>(8*(1-eased))),0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+        if(t>=1)KillTimer(hwnd,2);return 0;
+    }
+    if(msg==WM_DPICHANGED||msg==WM_DISPLAYCHANGE||msg==WM_SETTINGCHANGE) {
+        KillTimer(hwnd,2);SetLayeredWindowAttributes(hwnd,0,255,LWA_ALPHA);
+        MONITORINFO monitor{sizeof(monitor)};
+        if(GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&monitor))LayoutReminder(hwnd,monitor.rcWork);
+        return 0;
+    }
+    if(msg==WM_DESTROY){KillTimer(hwnd,2);ReleaseReminderFonts();popup=nullptr;reminder.scroll=0;reminder.dragY=-1;PostMessageW(scheduler,WM_APP,0,0);return 0;}
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
 void CheckDue() {
-    if(popup)return;
-    const auto now=Now();int next=-1;
+    const auto now=Now();
+    if(popup) {
+        const int queued=PendingReminderCount(now);
+        if(queued!=reminder.queued){reminder.queued=queued;RECT header{0,0,reminder.width,Px(50)};InvalidateRect(popup,&header,FALSE);}
+        return;
+    }
+    int next=-1;
     for(size_t i=0;i<tasks.size();++i)
         if(IsDue(tasks[i],now)&&(next<0||tasks[i].due<tasks[next].due))next=static_cast<int>(i);
     if(next<0)return;
-    RECT work{}; // Work area follows the monitor containing the cursor.
-    POINT cursor{};GetCursorPos(&cursor);MONITORINFO monitor{sizeof(monitor)};
+    RECT work{};POINT cursor{};GetCursorPos(&cursor);MONITORINFO monitor{sizeof(monitor)};
     if(GetMonitorInfoW(MonitorFromPoint(cursor,MONITOR_DEFAULTTOPRIMARY),&monitor))work=monitor.rcWork;
     else SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
-    const int width=(std::min)(440L,work.right-work.left),height=260;
-    popup=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,PopupClass,L"待办提醒 · nestlone-D",
-        WS_CAPTION|WS_SYSMENU,work.left+(work.right-work.left-width)/2,work.top+20,width,height,
+    reminding=next;reminder.scroll=0;reminder.queued=PendingReminderCount(now);
+    popup=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_LAYERED|WS_EX_CONTROLPARENT,PopupClass,L"待办提醒 · nestlone-D",
+        WS_POPUP|WS_SYSMENU|WS_CLIPCHILDREN,work.left+(work.right-work.left-440)/2,work.top+20,440,220,
         scheduler,nullptr,GetModuleHandleW(nullptr),nullptr);
-    if(!popup)return;
-    reminding=next;
-    const UINT dpi=GetDpiForWindow(popup);
-    auto scale=[&](int value){return MulDiv(value,static_cast<int>(dpi),96);};
-    const int scaledWidth=(std::min)(scale(440),static_cast<int>(work.right-work.left));
-    SetWindowPos(popup,nullptr,work.left+(work.right-work.left-scaledWidth)/2,work.top+scale(20),
-        scaledWidth,scale(height),SWP_NOZORDER|SWP_NOACTIVATE);
-    RECT client{};GetClientRect(popup,&client);
-    const int logicalWidth=MulDiv(client.right,96,static_cast<int>(dpi));
-    auto add=[&](const wchar_t* cls,const wchar_t* text,DWORD style,int id,int x,int y,int w,int h) {
-        HWND control=CreateWindowW(cls,text,WS_CHILD|WS_VISIBLE|style,scale(x),scale(y),scale(w),scale(h),popup,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),nullptr,nullptr);
-        SendMessageW(control,WM_SETFONT,reinterpret_cast<WPARAM>(uiFont),TRUE);
+    if(!popup){reminding=-1;return;}
+    SetWindowTextW(popup,(L"待办提醒："+tasks[next].text).c_str());
+    auto add=[&](const wchar_t* text,int id) {
+        HWND control=CreateWindowW(L"BUTTON",text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,0,0,30,30,popup,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),nullptr,nullptr);
+        SetWindowSubclass(control,ReminderButtonProc,1,0);
     };
-    add(L"STATIC",DueLabel(tasks[next].due).c_str(),0,0,20,14,logicalWidth-40,24);
-    add(L"EDIT",tasks[next].text.c_str(),ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL|WS_VSCROLL,0,20,45,logicalWidth-40,100);
-    add(L"BUTTON",L"完成",BS_PUSHBUTTON,1,20,165,100,32);
-    add(L"BUTTON",L"关闭提醒",BS_PUSHBUTTON,2,logicalWidth-135,165,110,32);
+    add(L"关闭提醒",2);add(L"关闭提醒",3);add(L"完成",1);
+    LayoutReminder(popup,work);
+    BOOL animations=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animations,0);
+    SetLayeredWindowAttributes(popup,0,animations?220:255,LWA_ALPHA);
     ShowWindow(popup,SW_SHOWNOACTIVATE);
+    if(animations){reminder.animationStart=GetTickCount64();SetTimer(popup,2,16,nullptr);}
 }
 LRESULT CALLBACK SchedulerProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     if(msg==WM_TIMER||msg==WM_APP||msg==WM_TIMECHANGE){CheckDue();return 0;}
@@ -242,6 +415,7 @@ LRESULT CALLBACK PageProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
 }
 void Register(const wchar_t* name,WNDPROC proc) {
     WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=proc;wc.lpszClassName=name;
+    if(wcscmp(name,PopupClass)==0)wc.style=CS_DROPSHADOW;
     wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hbrBackground=static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
     RegisterClassW(&wc);
 }
@@ -264,6 +438,13 @@ void ShutdownTodos() {
     if(scheduler){KillTimer(scheduler,1);DestroyWindow(scheduler);scheduler=nullptr;}
     if(uiFont){DeleteObject(uiFont);uiFont=nullptr;}
     reminding=-1;
+}
+bool ProcessTodoMessage(MSG& message) {
+    if(!popup||(message.hwnd!=popup&&!IsChild(popup,message.hwnd)))return false;
+    if(message.message==WM_KEYDOWN&&(message.wParam==VK_NEXT||message.wParam==VK_PRIOR)) {
+        ScrollReminder(Px(message.wParam==VK_NEXT?100:-100));return true;
+    }
+    return IsDialogMessageW(popup,&message)!=FALSE;
 }
 HWND CreateTodoPage(HWND parent,HFONT font) {
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_DATE_CLASSES|ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&controls);
@@ -290,6 +471,23 @@ HWND CreateTodoPage(HWND parent,HFONT font) {
     Editor(-1);Refresh();return page;
 }
 #ifdef DESKBOX_TESTING
+bool SaveReminderPreview(const wchar_t* path) {
+    HDC screen=GetDC(popup),dc=CreateCompatibleDC(screen);
+    HBITMAP bitmap=CreateCompatibleBitmap(screen,reminder.width,reminder.height);
+    auto old=SelectObject(dc,bitmap);PaintReminder(dc);
+    for(int id:{1,2,3}) {
+        HWND button=GetDlgItem(popup,id);RECT rect{};GetWindowRect(button,&rect);
+        MapWindowPoints(nullptr,popup,reinterpret_cast<POINT*>(&rect),2);
+        const int saved=SaveDC(dc);SetViewportOrgEx(dc,rect.left,rect.top,nullptr);
+        DRAWITEMSTRUCT item{};item.CtlID=id;item.hwndItem=button;item.hDC=dc;
+        item.rcItem={0,0,rect.right-rect.left,rect.bottom-rect.top};DrawReminderButton(item);RestoreDC(dc,saved);
+    }
+    SelectObject(dc,old);
+    Gdiplus::Bitmap image(bitmap,nullptr);
+    const CLSID png={0x557cf406,0x1a04,0x11d3,{0x9a,0x73,0x00,0x00,0xf8,0x1e,0xf3,0x2e}};
+    const bool ok=image.Save(path,&png,nullptr)==Gdiplus::Ok;
+    DeleteObject(bitmap);DeleteDC(dc);ReleaseDC(popup,screen);return ok;
+}
 bool RunTodoRegressionChecks() {
     if(scheduler||page||popup)return false;
     const auto original=tasks;
@@ -307,6 +505,26 @@ bool RunTodoRegressionChecks() {
     InitializeTodos(nullptr);
     CheckDue();const HWND first=popup;
     ok=ok&&first&&reminding==0;
+    ok=ok&&!(GetWindowLongPtrW(popup,GWL_STYLE)&WS_CAPTION)&&reminder.queued==1&&
+        !FindWindowExW(popup,nullptr,L"EDIT",nullptr);
+    HRGN region=CreateRectRgn(0,0,0,0);ok=ok&&GetWindowRgn(popup,region)!=ERROR;DeleteObject(region);
+    ok=SaveReminderPreview(L"build/todo-card-preview.png")&&ok;
+    tasks[1].completed=false;CheckDue();ok=ok&&popup==first&&reminder.queued==2;
+    tasks[1].completed=true;CheckDue();ok=ok&&reminder.queued==1;
+    reminder.animationStart=GetTickCount64()-1000;SendMessageW(popup,WM_TIMER,2,0);
+    BYTE opacity=0;DWORD flags=0;
+    ok=ok&&GetLayeredWindowAttributes(popup,nullptr,&opacity,&flags)&&opacity==255;
+    const int shortHeight=reminder.height;
+    tasks[0].text=std::wstring(600,L'宽')+L"\n末尾";
+    LayoutReminder(popup,reminder.work);
+    ok=ok&&reminder.height>shortHeight&&reminder.textHeight>reminder.content.bottom-reminder.content.top;
+    MSG scrollMessage{};scrollMessage.hwnd=GetDlgItem(popup,1);scrollMessage.message=WM_KEYDOWN;scrollMessage.wParam=VK_NEXT;
+    ok=ProcessTodoMessage(scrollMessage)&&reminder.scroll>0&&ok;
+    ScrollReminder(100000);
+    ok=ok&&reminder.scroll==reminder.textHeight-(reminder.content.bottom-reminder.content.top);
+    ok=SaveReminderPreview(L"build/todo-card-long-preview.png")&&ok;
+    ScrollReminder(-100000);ok=ok&&reminder.scroll==0;
+    tasks[0].text=due.text;LayoutReminder(popup,reminder.work);
     CheckDue();ok=ok&&popup==first&&!tasks[0].acknowledged;
     ShutdownTodos();
     ok=ok&&!tasks[0].acknowledged; // Exiting does not silently dismiss a reminder.
@@ -314,6 +532,7 @@ bool RunTodoRegressionChecks() {
     if(popup)SendMessageW(popup,WM_CLOSE,0,0);
     ok=ok&&tasks[0].acknowledged&&!tasks[0].completed&&!popup;
     CheckDue();ok=ok&&popup&&reminding==3;
+    ok=ok&&reminder.queued==0;
     if(popup)SendMessageW(popup,WM_COMMAND,1,0);
     ok=ok&&tasks[3].completed&&tasks[3].acknowledged&&!popup;
     ShutdownTodos();tasks.clear();ok=Load()&&ok;

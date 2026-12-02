@@ -111,6 +111,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if(nestlone::ProcessTodoMessage(message))continue;
         if(nestlone::ProcessSettingsMessage(message))continue;
         TranslateMessage(&message);DispatchMessageW(&message);
     }
