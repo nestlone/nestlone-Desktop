@@ -19,6 +19,7 @@ std::vector<Task> tasks;
 HWND scheduler=nullptr,page=nullptr,popup=nullptr;
 HFONT uiFont=nullptr;
 int editing=-1, reminding=-1;
+bool refreshing=false;
 #ifdef DESKBOX_TESTING
 std::filesystem::path testStore;
 #endif
@@ -88,6 +89,7 @@ std::wstring DueLabel(uint64_t due) {
 }
 void Refresh() {
     if(!page)return;
+    refreshing=true;
     HWND list=GetDlgItem(page,List);SendMessageW(list,WM_SETREDRAW,FALSE,0);
     ListView_DeleteAllItems(list);
     for(size_t i=0;i<tasks.size();++i) {
@@ -98,7 +100,9 @@ void Refresh() {
         const wchar_t* state=task.completed?L"已完成":task.acknowledged?L"已提醒":task.due<=Now()?L"已到期":L"待提醒";
         ListView_SetItemText(list,item.iItem,2,const_cast<wchar_t*>(state));
     }
+    if(editing>=0)ListView_SetItemState(list,editing,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
     SendMessageW(list,WM_SETREDRAW,TRUE,0);InvalidateRect(list,nullptr,TRUE);
+    refreshing=false;
     EnableWindow(GetDlgItem(page,Done),editing>=0);
     EnableWindow(GetDlgItem(page,Remove),editing>=0);
 }
@@ -185,9 +189,10 @@ LRESULT CALLBACK PageProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     }
     case WM_NOTIFY: {
         const auto* header=reinterpret_cast<NMHDR*>(lp);
-        if(header->idFrom==List&&header->code==NM_CLICK) {
-            int row=ListView_GetNextItem(GetDlgItem(hwnd,List),-1,LVNI_SELECTED);
-            if(row>=0)Editor(row);
+        if(header->idFrom==List&&header->code==LVN_ITEMCHANGED&&!refreshing) {
+            const auto* change=reinterpret_cast<NMLISTVIEW*>(lp);
+            if((change->uChanged&LVIF_STATE)&&(change->uNewState&LVIS_SELECTED)&&!(change->uOldState&LVIS_SELECTED))
+                Editor(change->iItem);
         }return 0;
     }
     case WM_COMMAND: {
