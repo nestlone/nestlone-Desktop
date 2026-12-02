@@ -361,6 +361,10 @@ int main() {
         SendMessageW(GetDlgItem(settings,2205),BM_CLICK,0,0);
         check(!IsWindowVisible(todoPage)&&IsWindowVisible(createNote),
             "leaving todo page restores notes without overlapping controls");
+        SendMessageW(GetDlgItem(settings,2207),BM_CLICK,0,0);
+        HWND apiPage=FindWindowExW(settings,nullptr,L"nestlone-D.ApiPage",nullptr);
+        check(apiPage&&IsWindowVisible(apiPage)&&!IsWindowVisible(todoPage)&&!IsWindowVisible(createNote),
+            "API navigation has an independent page without overlapping notes or todos");
         SendMessageW(settings,WM_SYSCOMMAND,SC_CLOSE,0);
         check(!IsWindow(settings)&&nestlone::g_widgets.size()==4,
             "system close closes settings while keeping desktop notes");

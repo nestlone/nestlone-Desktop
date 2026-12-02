@@ -1,5 +1,7 @@
 #include "Todo.h"
 #include "BoxModel.h"
+#include "LocalApi.h"
+#include "ApiJson.h"
 #include <commctrl.h>
 #include <windowsx.h>
 #include <gdiplus.h>
@@ -9,13 +11,19 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <unordered_set>
 
 namespace nestlone {
 namespace {
+std::wstring NewTaskId() {
+    GUID guid{};if(FAILED(CoCreateGuid(&guid)))return {};
+    wchar_t value[40]{};StringFromGUID2(guid,value,40);return std::wstring(value+1,36);
+}
 struct Task {
     std::wstring text;
     uint64_t due=0;
     bool completed=false, acknowledged=false;
+    std::wstring id=NewTaskId();
 };
 std::vector<Task> tasks;
 HWND scheduler=nullptr,page=nullptr,popup=nullptr;
@@ -65,7 +73,7 @@ std::filesystem::path StorePath() {
 bool Store() {
     const auto path=StorePath();const auto temp=path.wstring()+L".tmp";
     std::ofstream out(temp,std::ios::binary|std::ios::trunc);
-    const uint32_t magic=0x314f4454,count=static_cast<uint32_t>(tasks.size());
+    const uint32_t magic=0x324f4454,count=static_cast<uint32_t>(tasks.size());
     out.write(reinterpret_cast<const char*>(&magic),4);
     out.write(reinterpret_cast<const char*>(&count),4);
     for(const auto& task:tasks) {
@@ -75,6 +83,10 @@ bool Store() {
         out.write(reinterpret_cast<const char*>(&flags),1);
         out.write(reinterpret_cast<const char*>(&length),4);
         out.write(reinterpret_cast<const char*>(task.text.data()),length*sizeof(wchar_t));
+        const uint32_t idLength=static_cast<uint32_t>(task.id.size());
+        if(!idLength||idLength>68)return false;
+        out.write(reinterpret_cast<const char*>(&idLength),4);
+        out.write(reinterpret_cast<const char*>(task.id.data()),idLength*sizeof(wchar_t));
     }
     out.flush();const bool good=out.good();out.close();
     return good&&MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
@@ -84,8 +96,9 @@ bool Load() {
     if(!in)return GetFileAttributesW(StorePath().c_str())==INVALID_FILE_ATTRIBUTES;
     uint32_t magic=0,count=0;
     in.read(reinterpret_cast<char*>(&magic),4);in.read(reinterpret_cast<char*>(&count),4);
-    if(!in||magic!=0x314f4454||count>10000)return false;
+    if(!in||(magic!=0x314f4454&&magic!=0x324f4454)||count>10000)return false;
     std::vector<Task> loaded;
+    std::unordered_set<std::wstring> ids;
     for(uint32_t i=0;i<count;++i) {
         Task task;uint8_t flags=0;uint32_t length=0;
         in.read(reinterpret_cast<char*>(&task.due),8);
@@ -94,10 +107,25 @@ bool Load() {
         task.text.resize(length);
         in.read(reinterpret_cast<char*>(task.text.data()),length*sizeof(wchar_t));
         if(!in)return false;
+        if(magic==0x324f4454) {
+            uint32_t lengthId=0;in.read(reinterpret_cast<char*>(&lengthId),4);
+            if(!in||!lengthId||lengthId>68)return false;
+            task.id.resize(lengthId);in.read(reinterpret_cast<char*>(task.id.data()),lengthId*sizeof(wchar_t));
+            if(!in||task.id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")!=std::wstring::npos)return false;
+        }
+        if(!ids.insert(task.id).second)return false;
         task.completed=(flags&1)!=0;task.acknowledged=(flags&2)!=0;
         loaded.push_back(std::move(task));
     }
-    tasks=std::move(loaded);return true;
+    tasks=std::move(loaded);
+    // Atomic upgrade preserves the old file if saving the new stable IDs fails.
+    in.close();
+    if(magic==0x314f4454) {
+        const auto backup=StorePath().wstring()+L".pre-api";
+        if(!CopyFileW(StorePath().c_str(),backup.c_str(),TRUE)&&GetLastError()!=ERROR_FILE_EXISTS)return false;
+        return Store();
+    }
+    return true;
 }
 void Error(HWND owner) {
     MessageBoxW(owner,L"待办保存失败，请检查数据目录是否可写。此次修改未保存。",L"待办",MB_OK|MB_ICONERROR);
@@ -392,6 +420,7 @@ LRESULT CALLBACK PageProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             if(editing<0&&tasks.size()>=10000)return 0;
             auto previous=tasks;
             Task task{value.substr(first),due,false,false};
+            if(editing>=0)task.id=tasks[editing].id;
             if(editing<0)tasks.push_back(std::move(task));else tasks[editing]=std::move(task);
             if(!Store()){tasks=std::move(previous);Error(hwnd);return 0;}
             Editor(-1);Refresh();CheckDue();return 0;
@@ -447,6 +476,85 @@ bool ProcessTodoMessage(MSG& message) {
     }
     return IsDialogMessageW(popup,&message)!=FALSE;
 }
+ApiResponse HandleTodoApi(const std::string& method,const std::string& path,const std::string& body) {
+    auto error=[](int status,const char* code){return ApiResponse{status,std::string("{\"error\":\"")+code+"\"}"};};
+    if(!scheduler)return error(503,"todos_unavailable");
+    auto json=[](const Task& task) {
+        return std::string("{\"id\":")+api::Quote(task.id)+",\"title\":"+api::Quote(task.text)+",\"remind_at\":"+api::Quote(api::Iso(task.due))+
+            ",\"completed\":"+(task.completed?"true":"false")+",\"acknowledged\":"+(task.acknowledged?"true":"false")+"}";
+    };
+    if(path=="/v1/health"&&method=="GET") {
+        TIME_ZONE_INFORMATION zone{};const DWORD kind=GetTimeZoneInformation(&zone);
+        const LONG bias=zone.Bias+(kind==TIME_ZONE_ID_DAYLIGHT?zone.DaylightBias:zone.StandardBias);
+        return {200,"{\"service\":\"nestlone-D\",\"api_version\":1,\"server_time\":"+api::Quote(api::Iso(Now()))+
+            ",\"utc_offset_minutes\":"+std::to_string(-bias)+"}"};
+    }
+    const bool collection=path=="/v1/todos";
+    if(!collection&&path.rfind("/v1/todos/",0)!=0)return error(404,"not_found");
+    int index=-1;
+    if(!collection) {
+        std::wstring id;if(!api::Wide(path.substr(10),id))return error(400,"invalid_id");
+        for(size_t i=0;i<tasks.size();++i)if(tasks[i].id==id){index=static_cast<int>(i);break;}
+        if(index<0)return error(404,"not_found");
+    }
+    if(method=="GET") {
+        if(!collection)return {200,json(tasks[index])};
+        std::string out="{\"todos\":[";
+        for(const auto& task:tasks){if(out.back()!='[')out+=',';out+=json(task);}
+        return {200,out+"]}"};
+    }
+    if(method=="DELETE"&&!collection) {
+        if(popup)return error(409,"dismiss_active_reminder_first");
+        if(!body.empty())return error(400,"unexpected_body");
+        auto previous=tasks;tasks.erase(tasks.begin()+index);
+        if(!Store()){tasks=std::move(previous);return error(500,"save_failed");}
+        if(page){if(editing==index)Editor(-1);else if(editing>index)--editing;Refresh();}
+        return {200,"{\"deleted\":true}"};
+    }
+    if((method!="POST"||!collection)&&(method!="PATCH"||collection))return error(405,"method_not_allowed");
+    api::Object fields;if(!api::Parse(body,fields)||fields.empty())return error(400,"invalid_json_object");
+    for(const auto& [key,value]:fields) {
+        (void)value;
+        if(key!=L"title"&&key!=L"remind_at"&&key!=L"completed"&&key!=L"request_id")return error(400,"unknown_field");
+    }
+    const bool create=method=="POST";
+    if(create&&(!fields.count(L"title")||!fields.count(L"remind_at")||fields.count(L"completed")))return error(400,"title_and_remind_at_required");
+    if(!create&&fields.count(L"request_id"))return error(400,"request_id_is_immutable");
+    Task updated=create?Task{}:tasks[index];
+    if(fields.count(L"title")) {
+        auto text=std::get_if<std::wstring>(&fields[L"title"]);
+        if(!text||text->empty()||text->size()>1000||text->find_first_not_of(L" \t\r\n")==std::wstring::npos)return error(400,"invalid_title");
+        for(wchar_t c:*text)if(c<32&&c!=L'\n'&&c!=L'\r'&&c!=L'\t')return error(400,"invalid_title");
+        updated.text=*text;
+    }
+    if(fields.count(L"remind_at")) {
+        auto text=std::get_if<std::wstring>(&fields[L"remind_at"]);
+        if(!text||!api::Time(*text,updated.due))return error(400,"future_rfc3339_time_required");
+        updated.acknowledged=false;updated.completed=false;
+    }
+    if(fields.count(L"completed")) {
+        auto done=std::get_if<bool>(&fields[L"completed"]);if(!done)return error(400,"completed_must_be_boolean");
+        updated.completed=*done;updated.acknowledged=*done;
+    }
+    if(create&&fields.count(L"request_id")) {
+        auto id=std::get_if<std::wstring>(&fields[L"request_id"]);
+        if(!id||id->empty()||id->size()>64||id->find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")!=std::wstring::npos)return error(400,"invalid_request_id");
+        updated.id=L"api-"+*id;
+        for(const auto& existing:tasks)if(existing.id==updated.id) {
+            if(existing.text==updated.text&&existing.due==updated.due)return {200,json(existing)};
+            return error(409,"request_id_conflict");
+        }
+    }
+    if(create&&tasks.size()>=10000)return error(409,"todo_limit_reached");
+    if(fields.count(L"remind_at")&&updated.due<=Now())return error(400,"future_rfc3339_time_required");
+    if(!create&&popup&&index==reminding&&(fields.count(L"title")||fields.count(L"remind_at")||!updated.completed))return error(409,"dismiss_active_reminder_first");
+    auto previous=tasks;
+    if(create)tasks.push_back(updated);else tasks[index]=updated;
+    if(!Store()){tasks=std::move(previous);return error(500,"save_failed");}
+    if(!create&&popup&&index==reminding){reminding=-1;DestroyWindow(popup);}
+    if(page){if(!create&&editing==index)Editor(index);Refresh();}CheckDue();
+    return {create?201:200,json(updated)};
+}
 HWND CreateTodoPage(HWND parent,HFONT font) {
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_DATE_CLASSES|ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&controls);
     Register(PageClass,PageProc);
@@ -496,10 +604,21 @@ bool RunTodoRegressionChecks() {
     const uint64_t now=Now();
     Task due{L"测试 \"待办\"\n第二行",now-10000000,false,false};
     bool ok=IsDue(due,now);
+    // Exercise the previous release's storage format before writing new data.
+    {
+        std::ofstream legacy(testStore,std::ios::binary|std::ios::trunc);
+        const uint32_t magic=0x314f4454,count=1,length=static_cast<uint32_t>(due.text.size());const uint8_t flags=3;
+        legacy.write(reinterpret_cast<const char*>(&magic),4);legacy.write(reinterpret_cast<const char*>(&count),4);
+        legacy.write(reinterpret_cast<const char*>(&due.due),8);legacy.write(reinterpret_cast<const char*>(&flags),1);
+        legacy.write(reinterpret_cast<const char*>(&length),4);legacy.write(reinterpret_cast<const char*>(due.text.data()),length*sizeof(wchar_t));
+    }
+    ok=Load()&&tasks.size()==1&&tasks[0].text==due.text&&tasks[0].completed&&tasks[0].acknowledged&&ok;
+    const std::wstring migratedId=tasks.empty()?L"":tasks[0].id;
+    tasks.clear();ok=Load()&&tasks.size()==1&&tasks[0].id==migratedId&&ok;
     auto future=due;future.due=now+10000000;ok=ok&&!IsDue(future,now);
     auto complete=due;complete.completed=true;ok=ok&&!IsDue(complete,now);
     auto acknowledged=due;acknowledged.acknowledged=true;ok=ok&&!IsDue(acknowledged,now);
-    tasks={due,complete,acknowledged,due};ok=Store()&&ok;
+    tasks={due,complete,acknowledged,due};for(auto& task:tasks)task.id=NewTaskId();ok=Store()&&ok;
     tasks.clear();ok=Load()&&ok;
     ok=ok&&tasks.size()==4&&tasks[0].text==due.text&&tasks[0].due==due.due&&
         tasks[1].completed&&tasks[2].acknowledged;
@@ -546,11 +665,36 @@ bool RunTodoRegressionChecks() {
     ok=ok&&editing==-1&&ListView_GetNextItem(GetDlgItem(page,List),-1,LVNI_SELECTED)==-1;
     ListView_SetItemState(GetDlgItem(page,List),0,LVIS_SELECTED,LVIS_SELECTED);
     ok=ok&&editing==0;
-    DestroyWindow(page);ShutdownTodos();
+    DestroyWindow(page);
+    ok=RunLocalApiRegressionChecks()&&ok;
+    CreateTodoPage(scheduler,uiFont);SetDlgItemTextW(page,Text,L"未保存草稿");
+    const auto request=std::string("{\"title\":\"due check\",\"remind_at\":")+api::Quote(api::Iso(Now()+3600ULL*10000000))+",\"request_id\":\"due-check\"}";
+    ok=HandleTodoApi("POST","/v1/todos",request).status==201&&ok;
+    wchar_t draft[32]{};GetDlgItemTextW(page,Text,draft,32);
+    ok=ok&&std::wstring(draft)==L"未保存草稿";
+    DestroyWindow(page);
+    if(tasks.size()==5) {
+        const auto id=tasks.back().id;
+        tasks.back().due=Now()-10000000;Store();CheckDue();
+        ok=ok&&popup&&reminding==4;
+        ok=HandleTodoApi("PATCH","/v1/todos/"+api::Utf8(id),"{\"completed\":true}").status==200&&ok;
+        ok=ok&&!popup&&tasks.back().completed;
+        ok=HandleTodoApi("DELETE","/v1/todos/"+api::Utf8(id),"").status==200&&ok;
+    } else ok=false;
+    const auto savedPath=testStore;
+    testStore=savedPath/L"child.dat"; // A file cannot be used as a directory: deterministic save failure.
+    const size_t previousCount=tasks.size();
+    ok=HandleTodoApi("POST","/v1/todos",request).status==500&&tasks.size()==previousCount&&ok;
+    testStore=savedPath;
+    std::vector<std::wstring> previousIds;for(const auto& task:tasks)previousIds.push_back(task.id);
+    tasks.clear();ok=Load()&&tasks.size()==previousIds.size()&&ok;
+    for(size_t i=0;i<tasks.size()&&i<previousIds.size();++i)ok=(tasks[i].id==previousIds[i])&&ok;
+    ShutdownTodos();
     // Truncated data must not replace a valid in-memory collection.
     {std::ofstream corrupt(testStore,std::ios::binary|std::ios::trunc);corrupt.put('x');}
     ok=!Load()&&tasks.size()==4&&ok;
     std::error_code error;std::filesystem::remove(testStore,error);
+    std::filesystem::remove(testStore.wstring()+L".pre-api",error);
     testStore.clear();tasks=original;return ok;
 }
 #endif

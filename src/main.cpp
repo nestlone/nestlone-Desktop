@@ -8,6 +8,7 @@
 #include "IconFactory.h"
 #include "Settings.h"
 #include "Todo.h"
+#include "LocalApi.h"
 #include "DesktopItems.h"
 #include "DesktopSession.h"
 #include "resource.h"
@@ -45,6 +46,7 @@ LRESULT CALLBACK ControlProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         return 0;
     case WM_DESTROY:
         nestlone::CloseSettings();
+        nestlone::ShutdownLocalApi();
         nestlone::ShutdownTodos();
         nestlone::SaveLayout(g_layout);
         nestlone::DestroyCanvas();
@@ -109,6 +111,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
         DestroyWindow(g_control);
     }
 
+    if(IsWindow(g_control))nestlone::InitializeLocalApi(g_control);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         if(nestlone::ProcessTodoMessage(message))continue;
