@@ -2,6 +2,26 @@
 #include "../../src/Settings.h"
 #include "../../src/Todo.h"
 #include <cstdio>
+class DragTestData final : public IDataObject {
+    LONG refs=1;
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** value) override {
+        if(!value)return E_POINTER;*value=nullptr;
+        if(iid!=IID_IUnknown&&iid!=IID_IDataObject)return E_NOINTERFACE;
+        *value=static_cast<IDataObject*>(this);AddRef();return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {return InterlockedIncrement(&refs);}
+    ULONG STDMETHODCALLTYPE Release() override {LONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
+    HRESULT STDMETHODCALLTYPE GetData(FORMATETC*,STGMEDIUM*) override {return DV_E_FORMATETC;}
+    HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*,STGMEDIUM*) override {return E_NOTIMPL;}
+    HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC*) override {return DV_E_FORMATETC;}
+    HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*,FORMATETC*) override {return E_NOTIMPL;}
+    HRESULT STDMETHODCALLTYPE SetData(FORMATETC*,STGMEDIUM*,BOOL) override {return E_NOTIMPL;}
+    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD,IEnumFORMATETC**) override {return E_NOTIMPL;}
+    HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC*,DWORD,IAdviseSink*,DWORD*) override {return OLE_E_ADVISENOTSUPPORTED;}
+    HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override {return OLE_E_ADVISENOTSUPPORTED;}
+    HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA**) override {return OLE_E_ADVISENOTSUPPORTED;}
+};
 int main() {
     Gdiplus::GdiplusStartupInput input;ULONG_PTR token=0;
     if(Gdiplus::GdiplusStartup(&token,&input,nullptr)!=Gdiplus::Ok)return 1;
@@ -98,6 +118,74 @@ int main() {
     check(ownership.desktop.empty(),"box assignment removes stale desktop placement");
     check(nestlone::AssignDesktopItem(ownership,L"C:\\DeskBox\\one.lnk",-1,{130,140}),"move item back to desktop");
     check(ownership.boxes[1].items.size()==1 && ownership.desktop.size()==1 && ownership.desktop[0].point.x==130,"desktop assignment removes box ownership and stores position");
+    {
+        nestlone::Layout dragLayout;
+        nestlone::Box root,tab;root.id=L"drop-root";root.activeTabId=L"drop-tab";root.rect={300,50,680,420};
+        tab.id=L"drop-tab";tab.groupId=root.id;tab.rect=root.rect;
+        dragLayout.boxes={root,tab};
+        const std::wstring path=L"::drag-test-one",other=L"::drag-test-two";
+        dragLayout.desktop={{path,{50,60}},{other,{130,60}}};
+        nestlone::g_layout=&dragLayout;nestlone::g_visible=true;
+        nestlone::g_snapshot=snapshot;nestlone::g_snapshot.entries={{path,L"One",{50,60}},{other,L"Two",{130,60}}};
+        nestlone::g_visualDirty=true;nestlone::PaintAll();
+        auto prepare=[&]() {
+            nestlone::g_shellDrag=std::make_unique<nestlone::ShellDragContext>();
+            nestlone::g_shellDrag->data.Attach(new DragTestData);
+            nestlone::g_shellDrag->starts={{path,{50,60}},{other,{130,60}}};
+            nestlone::g_shellDrag->anchor=path;
+            nestlone::g_shellDrag->mouse={55+GetSystemMetrics(SM_XVIRTUALSCREEN),65+GetSystemMetrics(SM_YVIRTUALSCREEN)};
+        };
+        auto screen=[](LONG x,LONG y){return POINTL{x+GetSystemMetrics(SM_XVIRTUALSCREEN),y+GetSystemMetrics(SM_YVIRTUALSCREEN)};};
+        nestlone::CanvasDropTarget drop;
+        prepare();DWORD effect=DROPEFFECT_MOVE;
+        drop.DragEnter(nestlone::g_shellDrag->data.Get(),MK_LBUTTON,screen(400,220),&effect);
+        check(effect==DROPEFFECT_MOVE&&dragLayout.boxes[1].items.empty()&&dragLayout.desktop.size()==2,
+            "OLE hover over a box does not change ownership before release");
+        drop.DragLeave();
+        check(nestlone::g_shellDrag&&dragLayout.desktop.size()==2,
+            "passing through another window retains the original drag context");
+        nestlone::VisualIcon rejected;rejected.path=L"::invalid-drop-target";rejected.hit={700,500,760,560};
+        nestlone::g_visualIcons.push_back(rejected);
+        effect=DROPEFFECT_MOVE;
+        drop.DragEnter(nestlone::g_shellDrag->data.Get(),MK_LBUTTON,screen(720,520),&effect);
+        effect=DROPEFFECT_MOVE;
+        drop.DragOver(MK_LBUTTON,screen(400,220),&effect);
+        check(effect==DROPEFFECT_MOVE&&dragLayout.desktop.size()==2,
+            "a rejected hovered icon does not lose drag data when returning to a box");
+        drop.DragLeave();nestlone::g_visualIcons.pop_back();
+        effect=DROPEFFECT_MOVE;
+        drop.DragEnter(nestlone::g_shellDrag->data.Get(),MK_LBUTTON,screen(750,450),&effect);
+        effect=DROPEFFECT_MOVE;
+        drop.Drop(nestlone::g_shellDrag->data.Get(),0,screen(400,220),&effect);
+        check(nestlone::g_shellDrag->handled&&effect==DROPEFFECT_MOVE&&dragLayout.boxes[1].items.size()==2&&
+            dragLayout.boxes[0].items.empty()&&dragLayout.desktop.empty(),
+            "returning from another window drops all selected icons into the active tab at the final release point");
+        nestlone::g_shellDrag.reset();
+        prepare();effect=DROPEFFECT_MOVE;
+        drop.DragEnter(nestlone::g_shellDrag->data.Get(),MK_LBUTTON,screen(750,450),&effect);
+        drop.DragLeave();
+        check(!nestlone::g_shellDrag->handled&&dragLayout.boxes[1].items.size()==2,
+            "leaving or cancelling an OLE drag never removes source ownership");
+        effect=DROPEFFECT_MOVE;
+        drop.DragEnter(nestlone::g_shellDrag->data.Get(),MK_LBUTTON,screen(400,220),&effect);
+        effect=DROPEFFECT_MOVE;drop.Drop(nestlone::g_shellDrag->data.Get(),0,screen(750,450),&effect);
+        check(nestlone::g_shellDrag->handled&&dragLayout.boxes[1].items.empty()&&dragLayout.desktop.size()==2,
+            "returning to desktop empty space preserves both files and places their icons");
+        nestlone::g_shellDrag.reset();
+        nestlone::DesktopDragSource source;
+        check(source.QueryContinueDrag(TRUE,MK_LBUTTON)==DRAGDROP_S_CANCEL&&
+            source.QueryContinueDrag(FALSE,MK_LBUTTON)==S_OK&&source.QueryContinueDrag(FALSE,0)==DRAGDROP_S_DROP,
+            "native source waits for release and supports Escape cancellation");
+        check(!nestlone::ShouldRemoveShellSource(DRAGDROP_S_CANCEL,DROPEFFECT_MOVE,false)&&
+            !nestlone::ShouldRemoveShellSource(DRAGDROP_S_DROP,DROPEFFECT_MOVE,true)&&
+            !nestlone::ShouldRemoveShellSource(DRAGDROP_S_DROP,DROPEFFECT_COPY,false)&&
+            nestlone::ShouldRemoveShellSource(DRAGDROP_S_DROP,DROPEFFECT_MOVE,false),
+            "source cleanup occurs only after a successful external move, never cancellation or internal collection");
+        dragLayout.boxes[0].collapsed=true;
+        check(!nestlone::DropBoxAt({400,220}),"collapsed groups do not collect invisible drops");
+        nestlone::FinishQueuedLayoutSave(false);nestlone::CancelDesktopMoves();nestlone::g_moves.clear();nestlone::g_pending=0;
+        nestlone::ReleaseVisualIcons();nestlone::g_snapshot={};nestlone::g_layout=nullptr;nestlone::g_iconDrag=-1;nestlone::g_iconDragStart.clear();
+    }
     nestlone::Box list;list.rect={10,10,220,80};list.items={L"0",L"1"};list.iconView=false;auto listRect=nestlone::FitGrid(list,snapshot);check(listRect.bottom>=list.rect.top+nestlone::HeaderHeight()+16+2*nestlone::HeaderHeight(),"list view expands one row per item");check(nestlone::BoxSlot(list,{20,list.rect.top+nestlone::HeaderHeight()+10})==0,"list view hit testing uses rows");
     nestlone::Layout groups;
     nestlone::Box a,b,c;a.id=L"a";a.title=L"A";a.groupTitle=L"Group";a.activeTabId=L"c";

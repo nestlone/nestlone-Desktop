@@ -80,6 +80,30 @@ struct VisualIcon {
 std::vector<VisualIcon> g_visualIcons;
 int g_iconDrag=-1; POINT g_iconMouseStart{};
 std::vector<std::pair<std::wstring,POINT>> g_iconDragStart;
+struct ShellDragContext {
+    ComPtr<IDataObject> data;
+    std::vector<std::pair<std::wstring,POINT>> starts;
+    std::wstring anchor;
+    POINT mouse{};
+    bool handled=false;
+};
+std::unique_ptr<ShellDragContext> g_shellDrag;
+void FinishVisualDrag(const POINT* dropPoint=nullptr);
+bool IsOwnShellDrag(IDataObject* data) {
+    if(!data||!g_shellDrag)return false;
+    ComPtr<IUnknown> incoming,source;
+    data->QueryInterface(IID_PPV_ARGS(&incoming));
+    g_shellDrag->data.As(&source);
+    return incoming&&incoming.Get()==source.Get();
+}
+std::wstring ShellHoverIcon(POINT point) {
+    for(auto it=g_visualIcons.rbegin();it!=g_visualIcons.rend();++it) {
+        const bool moving=g_shellDrag&&std::any_of(g_shellDrag->starts.begin(),g_shellDrag->starts.end(),
+            [&](const auto& entry){return _wcsicmp(entry.first.c_str(),it->path.c_str())==0;});
+        if(!moving&&PtInRect(&it->hit,point)&&(!it->list||PtInRect(&it->clip,point)))return it->path;
+    }
+    return {};
+}
 int g_focusIcon=-1; bool g_iconMoved=false; int g_boxButton=0;
 bool g_marquee=false,g_marqueeMoved=false,g_marqueeCtrl=false,g_marqueeShift=false;
 POINT g_marqueeStart{};
@@ -1518,16 +1542,34 @@ ComPtr<IDropTarget> ShellDropTargetFor(const std::wstring& path) {
 // The canvas owns icon hit testing, so it must also be an OLE drop target.
 // Delegate the actual operation to the selected item's Shell IDropTarget: this
 // retains Explorer's behavior for programs, folders, Recycle Bin and extensions.
+Box* DropBoxAt(POINT point) {
+    if(!g_layout)return nullptr;
+    for(auto it=g_layout->boxes.rbegin();it!=g_layout->boxes.rend();++it)if(IsGroupRoot(*it)) {
+        RECT body=it->rect;body.top+=BoxHeaderHeight(*it);
+        if(!it->collapsed&&PtInRect(&body,point))return ActiveBox(*it);
+    }
+    return nullptr;
+}
+bool CompleteOwnShellDrop(POINT point);
 class CanvasDropTarget final : public IDropTarget {
     LONG references_=1;ComPtr<IDropTarget> target_;ComPtr<IDataObject> data_;std::wstring path_;
     void Clear(bool leave) {if(target_&&leave)target_->DragLeave();target_.Reset();data_.Reset();path_.clear();}
     HRESULT Select(IDataObject* data,DWORD keys,POINTL point,DWORD* effect) {
-        const int index=HitVisualIcon(point.x-GetSystemMetrics(SM_XVIRTUALSCREEN),point.y-GetSystemMetrics(SM_YVIRTUALSCREEN));
-        const std::wstring next=index>=0?g_visualIcons[index].path:L"";
+        // Retain a reference before Clear(): DragOver can pass data_.Get().
+        ComPtr<IDataObject> incoming=data;
+        const POINT local{point.x-GetSystemMetrics(SM_XVIRTUALSCREEN),point.y-GetSystemMetrics(SM_YVIRTUALSCREEN)};
+        const std::wstring next=ShellHoverIcon(local);
+        if(IsOwnShellDrag(data)&&next.empty()) {
+            Clear(true);data_=incoming;path_=L"<own-desktop>";
+            if(effect)*effect=(*effect&DROPEFFECT_MOVE)?DROPEFFECT_MOVE:DROPEFFECT_NONE;
+            return S_OK;
+        }
         const std::wstring key=next.empty()?L"<desktop-background>":next;
+        if(target_&&key==path_)return target_->DragOver(keys,point,effect);
         if(!target_||_wcsicmp(key.c_str(),path_.c_str())!=0) {Clear(true);if(next.empty())CreateDesktopBackgroundDropTarget(g_host.defviewParent?g_host.defviewParent:g_background,target_.GetAddressOf());else target_=ShellDropTargetFor(next);path_=key;}
+        data_=incoming;
         if(!target_) {if(effect)*effect=DROPEFFECT_NONE;return S_OK;}
-        data_=data;return target_->DragEnter(data,keys,point,effect);
+        return target_->DragEnter(incoming.Get(),keys,point,effect);
     }
 public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** value) override {if(!value)return E_POINTER;*value=nullptr;if(iid==IID_IUnknown||iid==IID_IDropTarget){*value=static_cast<IDropTarget*>(this);AddRef();return S_OK;}return E_NOINTERFACE;}
@@ -1535,14 +1577,29 @@ public:
     ULONG STDMETHODCALLTYPE Release() override {const LONG count=InterlockedDecrement(&references_);if(!count)delete this;return static_cast<ULONG>(count);}
     HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data,DWORD keys,POINTL point,DWORD* effect) override {return Select(data,keys,point,effect);}
     HRESULT STDMETHODCALLTYPE DragOver(DWORD keys,POINTL point,DWORD* effect) override {
-        const int index=HitVisualIcon(point.x-GetSystemMetrics(SM_XVIRTUALSCREEN),point.y-GetSystemMetrics(SM_YVIRTUALSCREEN));
-        const std::wstring next=index>=0?g_visualIcons[index].path:L"";
+        const std::wstring next=ShellHoverIcon({point.x-GetSystemMetrics(SM_XVIRTUALSCREEN),point.y-GetSystemMetrics(SM_YVIRTUALSCREEN)});
+        if(IsOwnShellDrag(data_.Get())&&next.empty()) {
+            if(path_!=L"<own-desktop>")return Select(data_.Get(),keys,point,effect);
+            if(effect)*effect=(*effect&DROPEFFECT_MOVE)?DROPEFFECT_MOVE:DROPEFFECT_NONE;
+            return S_OK;
+        }
         const std::wstring key=next.empty()?L"<desktop-background>":next;
         if(key!=path_)return Select(data_.Get(),keys,point,effect);
         if(!target_){if(effect)*effect=DROPEFFECT_NONE;return S_OK;}return target_->DragOver(keys,point,effect);
     }
     HRESULT STDMETHODCALLTYPE DragLeave() override {Clear(true);return S_OK;}
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* data,DWORD keys,POINTL point,DWORD* effect) override {
+        // Resolve again at release; the last DragOver position is only feedback.
+        const DWORD allowed=effect?*effect:DROPEFFECT_NONE;
+        const HRESULT selected=Select(data,keys,point,effect);
+        if(FAILED(selected)){Clear(true);return selected;}
+        if(!effect||*effect==DROPEFFECT_NONE){Clear(true);return S_OK;}
+        if(path_==L"<own-desktop>"&&IsOwnShellDrag(data)) {
+            const POINT local{point.x-GetSystemMetrics(SM_XVIRTUALSCREEN),point.y-GetSystemMetrics(SM_YVIRTUALSCREEN)};
+            const bool accepted=(allowed&DROPEFFECT_MOVE)&&CompleteOwnShellDrop(local);
+            if(effect)*effect=accepted?DROPEFFECT_MOVE:DROPEFFECT_NONE;
+            Clear(true);return S_OK;
+        }
         const HRESULT result=target_?target_->Drop(data,keys,point,effect):S_OK;
         if(!target_&&effect)*effect=DROPEFFECT_NONE;Clear(false);PostMessageW(g_manager,WM_APP+12,0,0);return result;
     }
@@ -1664,27 +1721,39 @@ public:
 bool IsCanvasSurfaceWindow(HWND window) {
     return window&&(window==g_background||IsChild(g_background,window));
 }
+bool ShouldRemoveShellSource(HRESULT result,DWORD effect,bool internal) {
+    return result==DRAGDROP_S_DROP&&!internal&&(effect&DROPEFFECT_MOVE);
+}
 void RemoveMovedDesktopItems(const std::vector<std::wstring>& paths);
 void BeginExternalShellDrag() {
+    if(g_shellDrag)return;
     std::vector<std::wstring> paths;
     for(const auto& item:g_iconDragStart)paths.push_back(item.first);
     if(paths.empty())return;
     ComPtr<IDataObject> data;
     const HRESULT create=CreateDesktopDataObject(paths,data.GetAddressOf());
     if(FAILED(create)){db::LogF("[drag] desktop data object unavailable: 0x%08lx",static_cast<unsigned long>(create));return;}
-    const bool hadPreview=g_iconDragPreview!=nullptr;
+    auto context=std::make_unique<ShellDragContext>();
+    context->data=data;context->starts=g_iconDragStart;context->mouse=g_iconMouseStart;
+    if(g_iconDrag>=0&&g_iconDrag<static_cast<int>(g_visualIcons.size()))context->anchor=g_visualIcons[g_iconDrag].path;
+    g_shellDrag=std::move(context);
     EndIconDragPreview();
     g_iconDrag=-1;g_iconMoved=false;g_iconDragStart.clear();
+    // The preview fallback may have shifted visual coordinates. Ownership and
+    // positions remain unchanged until a real Drop has completed.
+    g_visualGeometryDirty=true;
     if(GetCapture())ReleaseCapture();
-    if(hadPreview)PaintWindow(g_background);
+    PaintAll();
     auto* source=new DesktopDragSource();DWORD effect=DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK;
     const HRESULT result=DoDragDrop(data.Get(),source,effect,&effect);
     source->Release();
-    if(SUCCEEDED(result)&&(effect&DROPEFFECT_MOVE)) {
+    const bool internallyHandled=g_shellDrag&&g_shellDrag->handled;
+    if(ShouldRemoveShellSource(result,effect,internallyHandled)) {
         // The target owns the filesystem operation.  Hide the source visuals
         // immediately and let the regular shell refresh confirm the move.
         MarkPendingShellDrops(paths);RemoveMovedDesktopItems(paths);
     }
+    g_shellDrag.reset();
     g_visualDirty=true;PaintAll();
     PostMessageW(g_manager,WM_APP+12,0,0);
 }
@@ -1712,22 +1781,16 @@ bool CompleteDesktopShellDrop(ShellDropOperation& operation) {
     if(operation.agreedEffect&DROPEFFECT_MOVE)RemoveMovedDesktopItems(operation.paths);
     PostMessageW(g_manager,WM_APP+12,0,0);return true;
 }
-void FinishVisualDrag() {
+void FinishVisualDrag(const POINT* dropPoint) {
     if(g_iconDrag<0||g_iconDrag>=static_cast<int>(g_visualIcons.size()))return;
     const auto& anchor=g_visualIcons[g_iconDrag];
     POINT center{anchor.position.x+g_snapshot.iconSize/2,anchor.position.y+g_snapshot.iconSize/2};
+    if(dropPoint)center=*dropPoint;
     int target=-1;
     // Group tabs share one rectangle.  A drop belongs to the tab currently
     // visible in that rectangle, not to whichever grouped child is last in
     // the layout vector.
-    for(auto& root:g_layout->boxes)if(IsGroupRoot(root)) {
-        RECT r=root.rect;r.top+=BoxHeaderHeight(root);
-        if(!root.collapsed&&PtInRect(&r,center)) {
-            Box* active=ActiveBox(root);
-            target=static_cast<int>(active-&g_layout->boxes.front());
-            break;
-        }
-    }
+    if(auto* active=DropBoxAt(center))target=static_cast<int>(active-&g_layout->boxes.front());
     std::vector<int> affected;std::vector<std::pair<std::wstring,POINT>> dragged;
     for(const auto& start:g_iconDragStart) {
         auto found=std::find_if(g_visualIcons.begin(),g_visualIcons.end(),[&](const auto& item){return _wcsicmp(item.path.c_str(),start.first.c_str())==0;});
@@ -1781,6 +1844,19 @@ void FinishVisualDrag() {
     g_visualDirty=true;g_iconDrag=-1;g_iconDragStart.clear();
     PaintAll();
     QueueLayoutSave();
+}
+bool CompleteOwnShellDrop(POINT point) {
+    if(!g_shellDrag||g_shellDrag->handled||!g_layout||!g_visible)return false;
+    const auto anchor=std::find_if(g_visualIcons.begin(),g_visualIcons.end(),[](const auto& icon){return icon.path==g_shellDrag->anchor;});
+    if(anchor==g_visualIcons.end())return false;
+    g_iconDrag=static_cast<int>(anchor-g_visualIcons.begin());
+    g_iconDragStart=g_shellDrag->starts;
+    const POINT screen{point.x+GetSystemMetrics(SM_XVIRTUALSCREEN),point.y+GetSystemMetrics(SM_YVIRTUALSCREEN)};
+    ApplyIconDragOffset({screen.x-g_shellDrag->mouse.x,screen.y-g_shellDrag->mouse.y});
+    g_shellDrag->handled=true;
+    FinishVisualDrag(&point);
+    g_iconMoved=false;
+    return true;
 }
 bool PrimeSurface() {
     if(!g_background||!IsWindow(g_background))return false;
@@ -2009,7 +2085,8 @@ LRESULT CALLBACK DecorationProc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
                     g_iconDrag=anchor;
                     ApplyIconDragOffset({cursor.x-g_iconMouseStart.x,cursor.y-g_iconMouseStart.y});
                     EndIconDragPreview();
-                    FinishVisualDrag();
+                    const POINT drop{cursor.x-GetSystemMetrics(SM_XVIRTUALSCREEN),cursor.y-GetSystemMetrics(SM_YVIRTUALSCREEN)};
+                    FinishVisualDrag(&drop);
                     g_iconMoved=false;
                 } else {
                     g_iconDragStart.clear();
@@ -2231,7 +2308,7 @@ LRESULT CALLBACK ManagerProc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
         return 0;
     }
     const auto gestureActive=[] {
-        return g_drag||g_tabPending||g_marquee||g_iconDrag>=0||
+        return g_drag||g_tabPending||g_marquee||g_iconDrag>=0||g_shellDrag||
             std::any_of(g_widgets.begin(),g_widgets.end(),[](const auto& w){return w->dragging||w->resizing;});
     };
     if(message==WM_TIMER&&wp==kLayoutSaveTimer) {
