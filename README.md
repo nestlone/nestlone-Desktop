@@ -26,7 +26,7 @@
 build.bat
 ```
 
-输出文件为 `build\nestlone-D.exe`。启动后通过系统托盘访问功能。
+输出文件为 `build\nestlone-D.exe`。双击托盘图标打开设置中心，右键访问功能菜单。
 
 ## 使用方式
 

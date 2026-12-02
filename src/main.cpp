@@ -32,7 +32,7 @@ LRESULT CALLBACK ControlProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
     switch (message) {
     case nestlone::WM_TRAY:
         if (lParam == WM_RBUTTONUP) nestlone::TrayShowMenu(hwnd);
-        else if (lParam == WM_LBUTTONDBLCLK) DispatchCanvas(nestlone::CanvasCommand::Toggle);
+        else if (lParam == WM_LBUTTONDBLCLK) PostMessageW(hwnd, WM_COMMAND, nestlone::ID_TRAY_SETTINGS, 0);
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
