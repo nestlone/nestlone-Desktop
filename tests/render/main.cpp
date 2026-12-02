@@ -1,10 +1,12 @@
 #include "../../src/DesktopCanvas.cpp"
 #include "../../src/Settings.h"
+#include "../../src/Todo.h"
 #include <cstdio>
 int main() {
     Gdiplus::GdiplusStartupInput input;ULONG_PTR token=0;
     if(Gdiplus::GdiplusStartup(&token,&input,nullptr)!=Gdiplus::Ok)return 1;
     int failures=0;auto check=[&](bool ok,const char* text){printf("%s %s\n",ok?"PASS":"FAIL",text);if(!ok)++failures;};
+    check(nestlone::RunTodoRegressionChecks(),"todo persistence, due scheduling, manual dismissal and restart recovery");
     nestlone::Layout layout;nestlone::Box box;box.rect={20,20,300,220};box.title=L"Native";layout.boxes.push_back(box);
     std::vector<DWORD> low(320*240),high(low.size()),withItems(low.size());
     layout.opacity=20;check(nestlone::RenderPixels(low.data(),320,240,layout),"render background at 20%");
@@ -352,6 +354,13 @@ int main() {
         SendMessageW(createNote,BM_CLICK,0,0);
         check(widgets.widgets.size()==4&&nestlone::g_widgets.size()==4&&ListView_GetItemCount(noteList)==4,
             "new note button creates a desktop note and refreshes the list");
+        SendMessageW(GetDlgItem(settings,2206),BM_CLICK,0,0);
+        HWND todoPage=FindWindowExW(settings,nullptr,L"nestlone-D.TodoPage",nullptr);
+        check(todoPage&&IsWindowVisible(todoPage)&&!IsWindowVisible(createNote),
+            "todo navigation shows its own page and hides note controls");
+        SendMessageW(GetDlgItem(settings,2205),BM_CLICK,0,0);
+        check(!IsWindowVisible(todoPage)&&IsWindowVisible(createNote),
+            "leaving todo page restores notes without overlapping controls");
         SendMessageW(settings,WM_SYSCOMMAND,SC_CLOSE,0);
         check(!IsWindow(settings)&&nestlone::g_widgets.size()==4,
             "system close closes settings while keeping desktop notes");

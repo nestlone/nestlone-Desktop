@@ -1,4 +1,5 @@
 #include "Settings.h"
+#include "Todo.h"
 #include "DesktopCanvas.h"
 #include "DesktopItems.h"
 #include "resource.h"
@@ -32,6 +33,8 @@ constexpr int kSidebarAuto = 2202;
 constexpr int kSidebarBackup = 2203;
 constexpr int kSidebarAbout = 2204;
 constexpr int kSidebarWidgets = 2205;
+constexpr int kSidebarTodo = 2206;
+HWND g_todoPage=nullptr;
 int g_page=0;
 HFONT g_headingFont=nullptr;
 constexpr int kAboutRepository = 2501;
@@ -71,7 +74,7 @@ HWND g_backupList = nullptr;
 HWND g_close = nullptr;
 HWND g_sidebarAbout = nullptr;
 Layout* g_layout = nullptr;
-std::vector<HWND> g_themePage,g_autoPage,g_backupPage,g_aboutPage,g_widgetsPage;
+std::vector<HWND> g_themePage,g_autoPage,g_backupPage,g_aboutPage,g_widgetsPage,g_todosPage;
 std::vector<std::wstring> g_noteRows;
 bool g_refreshingNotes=false;
 Microsoft::WRL::ComPtr<IStream> g_githubLogoStream;
@@ -185,8 +188,8 @@ void RefreshNotes(HWND hwnd,const std::wstring& preferred={}) {
 }
 void SelectPage(HWND hwnd,int page) {
     g_page=page;
-    const std::vector<HWND>* pages[]={&g_themePage,&g_autoPage,&g_backupPage,&g_aboutPage,&g_widgetsPage};
-    for(int index=0;index<5;++index)if(index!=page)
+    const std::vector<HWND>* pages[]={&g_themePage,&g_autoPage,&g_backupPage,&g_aboutPage,&g_widgetsPage,&g_todosPage};
+    for(int index=0;index<6;++index)if(index!=page)
         for(HWND control:*pages[index])ShowWindow(control,SW_HIDE);
     if(page==0||page==1)RefreshBoxChoices();
     if(page==1)RefreshRuleRows();
@@ -344,6 +347,7 @@ void LayoutSettings(HWND hwnd) {
         ListView_SetColumnWidth(notes,1,62);
     }
     if(g_close)SetWindowPos(g_close,nullptr,client.right-116,client.bottom-42,88,30,SWP_NOZORDER|SWP_NOACTIVATE);
+    if(g_todoPage)SetWindowPos(g_todoPage,nullptr,kContentLeft,28,width,max(300L,client.bottom-92),SWP_NOZORDER|SWP_NOACTIVATE);
     if(g_sidebarAbout)SetWindowPos(g_sidebarAbout,nullptr,12,client.bottom-46,128,34,SWP_NOZORDER|SWP_NOACTIVATE);
     InvalidateRect(hwnd,nullptr,FALSE);
 }
@@ -567,7 +571,11 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
                 if(_wcsicmp(cls,L"Static")!=0)SetWindowLongPtrW(control,GWL_STYLE,GetWindowLongPtrW(control,GWL_STYLE)|WS_TABSTOP);
             }
         }
-        for(int id=kSidebarTheme;id<=kSidebarWidgets;++id) {
+        HWND todoNav=CreateWindowW(L"BUTTON",L"待办",WS_CHILD|WS_VISIBLE|BS_OWNERDRAW,12,220,128,34,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSidebarTodo)),nullptr,nullptr);
+        SendMessageW(todoNav,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
+        g_todoPage=CreateTodoPage(hwnd,font);
+        g_todosPage.push_back(g_todoPage);
+        for(int id=kSidebarTheme;id<=kSidebarTodo;++id) {
             HWND button=GetDlgItem(hwnd,id);
             SetWindowLongPtrW(button,GWL_STYLE,GetWindowLongPtrW(button,GWL_STYLE)|WS_TABSTOP);
         }
@@ -607,7 +615,7 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
         const auto& draw=*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
         if(draw.CtlType!=ODT_BUTTON)return FALSE;
         const UINT id=draw.CtlID;
-        const bool navigation=id>=kSidebarTheme&&id<=kSidebarWidgets;
+        const bool navigation=id>=kSidebarTheme&&id<=kSidebarTodo;
         const bool selected=navigation&&g_page==static_cast<int>(id-kSidebarTheme);
         const bool pressed=(draw.itemState&ODS_SELECTED)!=0;
         const bool disabled=(draw.itemState&ODS_DISABLED)!=0;
@@ -684,7 +692,7 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
     case WM_COMMAND:
-        if(LOWORD(wParam)>=kSidebarTheme&&LOWORD(wParam)<=kSidebarWidgets&&HIWORD(wParam)==BN_CLICKED) {
+        if(LOWORD(wParam)>=kSidebarTheme&&LOWORD(wParam)<=kSidebarTodo&&HIWORD(wParam)==BN_CLICKED) {
             SelectPage(hwnd,LOWORD(wParam)-kSidebarTheme);
             return 0;
         }
@@ -849,7 +857,7 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
         g_window=nullptr;g_close=nullptr;g_sidebarAbout=nullptr;g_value=nullptr;g_cornerValue=nullptr;
         g_defaultWidth=nullptr;g_defaultHeight=nullptr;g_fontFamily=nullptr;g_boxSelect=nullptr;g_autoBox=nullptr;
         g_autoExtensions=nullptr;g_autoRules=nullptr;g_backupList=nullptr;g_layout=nullptr;
-        g_themePage.clear();g_autoPage.clear();g_backupPage.clear();g_aboutPage.clear();g_widgetsPage.clear();
+        g_themePage.clear();g_autoPage.clear();g_backupPage.clear();g_aboutPage.clear();g_widgetsPage.clear();g_todosPage.clear();g_todoPage=nullptr;
         return 0;
     default: return DefWindowProcW(hwnd, message, wParam, lParam);
     }

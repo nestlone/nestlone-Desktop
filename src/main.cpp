@@ -7,6 +7,7 @@
 #include "Tray.h"
 #include "IconFactory.h"
 #include "Settings.h"
+#include "Todo.h"
 #include "DesktopItems.h"
 #include "DesktopSession.h"
 #include "resource.h"
@@ -44,6 +45,7 @@ LRESULT CALLBACK ControlProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         return 0;
     case WM_DESTROY:
         nestlone::CloseSettings();
+        nestlone::ShutdownTodos();
         nestlone::SaveLayout(g_layout);
         nestlone::DestroyCanvas();
         nestlone::TrayRemove(hwnd);
@@ -96,6 +98,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
         DestroyWindow(g_control);return 1;
     }
 
+    nestlone::InitializeTodos(g_control);
     db::HostInfo host = db::DiscoverDesktopHost();
     nestlone::RestoreHiddenDesktopListView();
     db::LogHostInfo(host);
