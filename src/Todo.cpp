@@ -108,6 +108,11 @@ void Refresh() {
 }
 void Editor(int index) {
     editing=index;SYSTEMTIME st{};GetLocalTime(&st);
+    if(index<0) {
+        refreshing=true;
+        ListView_SetItemState(GetDlgItem(page,List),-1,0,LVIS_SELECTED|LVIS_FOCUSED);
+        refreshing=false;
+    }
     if(index>=0) {
         const auto& task=tasks[index];FILETIME utc{static_cast<DWORD>(task.due),static_cast<DWORD>(task.due>>32)},local{};
         FileTimeToLocalFileTime(&utc,&local);FileTimeToSystemTime(&local,&st);
@@ -313,6 +318,15 @@ bool RunTodoRegressionChecks() {
     ok=ok&&tasks[3].completed&&tasks[3].acknowledged&&!popup;
     ShutdownTodos();tasks.clear();ok=Load()&&ok;
     ok=ok&&tasks.size()==4&&tasks[0].acknowledged&&!IsDue(tasks[0],Now());
+    InitializeTodos(nullptr);
+    CreateTodoPage(scheduler,uiFont);
+    ListView_SetItemState(GetDlgItem(page,List),0,LVIS_SELECTED,LVIS_SELECTED);
+    ok=ok&&editing==0;
+    Editor(-1);
+    ok=ok&&editing==-1&&ListView_GetNextItem(GetDlgItem(page,List),-1,LVNI_SELECTED)==-1;
+    ListView_SetItemState(GetDlgItem(page,List),0,LVIS_SELECTED,LVIS_SELECTED);
+    ok=ok&&editing==0;
+    DestroyWindow(page);ShutdownTodos();
     // Truncated data must not replace a valid in-memory collection.
     {std::ofstream corrupt(testStore,std::ios::binary|std::ios::trunc);corrupt.put('x');}
     ok=!Load()&&tasks.size()==4&&ok;
