@@ -30,7 +30,7 @@ std::vector<HWND> TopLevelsOfClass(const wchar_t* cls);
 std::vector<HWND> TopLevels();
 bool HasDescendantOfClass(HWND root, const wchar_t* cls);
 void DumpWindowTree(int maxDepth);
-HostInfo DiscoverDesktopHost();
+HostInfo DiscoverDesktopHost(bool queryIconCount=true);
 void LogHostInfo(const HostInfo& info);
 
 }  // namespace db

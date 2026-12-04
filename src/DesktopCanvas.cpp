@@ -1,6 +1,7 @@
 #include "DesktopCanvas.h"
 #include "NoteStyle.h"
 #include "DesktopSession.h"
+#include "DesktopProtection.h"
 #include "DesktopHost.h"
 #include "log.h"
 #include <windowsx.h>
@@ -22,6 +23,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
 
 namespace nestlone {
 namespace {
@@ -110,6 +115,9 @@ POINT g_marqueeStart{};
 RECT g_marqueeRect{};
 std::vector<std::wstring> g_selectionStart;
 std::vector<std::wstring> g_pendingDelete;
+struct NativeShortcutRequest {std::vector<std::wstring> paths;UINT key;};
+std::deque<NativeShortcutRequest> g_nativeShortcuts;
+ULONG g_shellNotify=0;
 struct PendingShellDrop {std::wstring path;ULONGLONG started=0;};
 std::vector<PendingShellDrop> g_pendingShellDrops;
 bool g_visualDirty=true;
@@ -781,12 +789,90 @@ std::shared_ptr<Gdiplus::Bitmap> DecodeIconImage(const std::wstring& path,int si
     return graphics.GetLastStatus()==Gdiplus::Ok?result:std::shared_ptr<Gdiplus::Bitmap>();
 }
 std::unordered_map<std::wstring,std::shared_ptr<Gdiplus::Bitmap>> g_iconCache;
+struct IconJob {std::wstring key,path;int size;};
+struct IconWorker {
+    std::mutex mutex;
+    HANDLE wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    ~IconWorker(){if(wake)CloseHandle(wake);}
+    bool stopping=false,posted=false;
+    HWND sink=nullptr;
+    std::deque<IconJob> jobs;
+    std::unordered_set<std::wstring> pending;
+    std::unordered_map<std::wstring,std::shared_ptr<Gdiplus::Bitmap>> ready;
+};
+std::shared_ptr<IconWorker> g_iconWorker;
+std::unordered_map<int,std::shared_ptr<Gdiplus::Bitmap>> g_placeholders;
+std::shared_ptr<Gdiplus::Bitmap> PlaceholderIcon(int size) {
+    if(auto found=g_placeholders.find(size);found!=g_placeholders.end())return found->second;
+    auto image=std::make_shared<Gdiplus::Bitmap>(size,size,PixelFormat32bppPARGB);
+    Gdiplus::Graphics g(image.get());g.Clear(Gdiplus::Color(0,0,0,0));
+    Gdiplus::SolidBrush paper(Gdiplus::Color(230,242,244,247));Gdiplus::Pen edge(Gdiplus::Color(220,170,175,183),1.0f);
+    const Gdiplus::RectF rect(size*0.18f,size*0.08f,size*0.64f,size*0.82f);
+    g.FillRectangle(&paper,rect);g.DrawRectangle(&edge,rect);
+    g_placeholders[size]=image;return image;
+}
+void StopIconWorker() {
+    if(!g_iconWorker)return;
+    auto worker=g_iconWorker;
+    {std::lock_guard lock(worker->mutex);worker->stopping=true;worker->sink=nullptr;worker->jobs.clear();worker->ready.clear();}
+    if(worker->wake)SetEvent(worker->wake);g_iconWorker.reset();
+}
+void QueueIconJob(const std::wstring& key,const std::wstring& path,int size) {
+    if(!g_manager)return;
+    if(!g_iconWorker) {
+        auto worker=std::make_shared<IconWorker>();worker->sink=g_manager;
+        if(!worker->wake)return;
+        std::thread([worker] {
+            const HRESULT com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+            Gdiplus::GdiplusStartupInput input;ULONG_PTR token=0;Gdiplus::GdiplusStartup(&token,&input,nullptr);
+            for(;;) {
+                const DWORD signaled=MsgWaitForMultipleObjects(1,&worker->wake,FALSE,INFINITE,QS_ALLINPUT);
+                if(signaled==WAIT_OBJECT_0+1) {
+                    MSG message{};while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}
+                    continue;
+                }
+                if(signaled==WAIT_FAILED)break;
+                IconJob job;
+                {std::lock_guard lock(worker->mutex);
+                    if(worker->stopping)break;if(worker->jobs.empty())continue;
+                    job=std::move(worker->jobs.front());worker->jobs.pop_front();
+                    if(!worker->jobs.empty())SetEvent(worker->wake);}
+                std::shared_ptr<Gdiplus::Bitmap> image;
+                if(SUCCEEDED(com)&&token)try {image=DecodeIconImage(job.path,job.size);}catch(...) {}
+                HWND notify=nullptr;
+                {std::lock_guard lock(worker->mutex);if(worker->stopping)break;worker->ready[job.key]=std::move(image);
+                    if(!worker->posted){worker->posted=true;notify=worker->sink;}}
+                if(notify)PostMessageW(notify,WM_APP+36,0,0);
+            }
+            {std::lock_guard lock(worker->mutex);worker->ready.clear();}
+            if(token)Gdiplus::GdiplusShutdown(token);if(SUCCEEDED(com))CoUninitialize();
+        }).detach();
+        g_iconWorker=worker;
+    }
+    {std::lock_guard lock(g_iconWorker->mutex);
+        if(!g_iconWorker->pending.insert(key).second)return;
+        g_iconWorker->jobs.push_back({key,path,size});}
+    SetEvent(g_iconWorker->wake);
+}
+bool CollectReadyIcons() {
+    if(!g_iconWorker)return false;
+    std::unordered_map<std::wstring,std::shared_ptr<Gdiplus::Bitmap>> ready;
+    {std::lock_guard lock(g_iconWorker->mutex);ready.swap(g_iconWorker->ready);g_iconWorker->posted=false;
+        for(const auto& entry:ready)g_iconWorker->pending.erase(entry.first);}
+    if(g_iconCache.size()+ready.size()>4096)g_iconCache.clear();
+    for(auto& entry:ready)g_iconCache[entry.first]=std::move(entry.second);
+    bool changed=false;
+    for(auto& icon:g_visualIcons) {
+        const auto found=g_iconCache.find(std::to_wstring(icon.size)+L":"+icon.path);
+        if(found!=g_iconCache.end()&&found->second&&icon.image!=found->second){icon.image=found->second;changed=true;}
+    }
+    return changed;
+}
 std::shared_ptr<Gdiplus::Bitmap> LoadIconImage(const std::wstring& path,int size) {
     const auto key=std::to_wstring(size)+L":"+path;
-    auto found=g_iconCache.find(key);if(found!=g_iconCache.end())return found->second;
-    auto image=DecodeIconImage(path,size);
-    if(image){if(g_iconCache.size()>=1024)g_iconCache.clear();g_iconCache.emplace(key,image);}
-    return image;
+    auto found=g_iconCache.find(key);if(found!=g_iconCache.end())return found->second?found->second:PlaceholderIcon(size);
+    try {QueueIconJob(key,path,size);}catch(...) {db::LogF("[icons] background decoder unavailable; retaining placeholder");}
+    return PlaceholderIcon(size);
 }
 int BoxRowHeight(const Box& box) { return max(30,HeaderHeight())+(box.iconView?0:0); }
 RECT BoxContentRect(const Box& box) {
@@ -1250,6 +1336,8 @@ void BeginItemRename(const std::wstring& requestedPath) {
     ShowRenameEditor(selectEnd);
 }
 void DestroyDecorations() {
+    if(IsWindow(g_hiddenListview))ReleaseHiddenDesktopListView(g_hiddenListview);
+    DisarmDesktopProtection();g_hiddenListview=nullptr;g_nativeHidden=false;
     EndDragPreview(false);
     EndIconDragPreview();
     g_iconDrag=-1;g_iconMoved=false;g_iconDragStart.clear();
@@ -1259,7 +1347,7 @@ void DestroyDecorations() {
     g_widgets.clear();
     for(auto& d:g_decorations){if(IsWindow(d->header))DestroyWindow(d->header);if(IsWindow(d->gripLeft))DestroyWindow(d->gripLeft);if(IsWindow(d->grip))DestroyWindow(d->grip);}
     g_decorations.clear();if(g_dropRegistered&&IsWindow(g_background)){RevokeDragDrop(g_background);g_dropRegistered=false;}if(IsWindow(g_background))DestroyWindow(g_background);g_background=nullptr;
-    ReleaseVisualIcons();if(IsWindow(g_hiddenListview))ReleaseHiddenDesktopListView(g_hiddenListview);g_hiddenListview=nullptr;g_nativeHidden=false;
+    ReleaseVisualIcons();
 }
 LRESULT CALLBACK DecorationProc(HWND,UINT,WPARAM,LPARAM);
 void FillNoteRect(HDC dc,const RECT& rect,COLORREF color) {
@@ -1532,6 +1620,7 @@ LRESULT CALLBACK WidgetProc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
 
 int HitVisualIcon(int x,int y) { for(int i=static_cast<int>(g_visualIcons.size())-1;i>=0;--i)if(PtInRect(&g_visualIcons[i].hit,POINT{x,y}))return i;return -1; }
 ComPtr<IDropTarget> ShellDropTargetFor(const std::wstring& path) {
+    DesktopOperationScope operation(DesktopOperation::DropTarget);
     PIDLIST_ABSOLUTE pidl=nullptr;ComPtr<IShellFolder> parent;PCUITEMID_CHILD child=nullptr;ComPtr<IDropTarget> target;
     if(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&pidl,0,nullptr))&&pidl) {
         if(SUCCEEDED(SHBindToParent(pidl,IID_PPV_ARGS(&parent),&child)))parent->GetUIObjectOf(g_host.defviewParent?g_host.defviewParent:g_background,1,&child,IID_IDropTarget,nullptr,reinterpret_cast<void**>(target.GetAddressOf()));
@@ -1569,6 +1658,7 @@ class CanvasDropTarget final : public IDropTarget {
         if(!target_||_wcsicmp(key.c_str(),path_.c_str())!=0) {Clear(true);if(next.empty())CreateDesktopBackgroundDropTarget(g_host.defviewParent?g_host.defviewParent:g_background,target_.GetAddressOf());else target_=ShellDropTargetFor(next);path_=key;}
         data_=incoming;
         if(!target_) {if(effect)*effect=DROPEFFECT_NONE;return S_OK;}
+        DesktopOperationScope operation(DesktopOperation::DropEnter);
         return target_->DragEnter(incoming.Get(),keys,point,effect);
     }
 public:
@@ -1585,7 +1675,8 @@ public:
         }
         const std::wstring key=next.empty()?L"<desktop-background>":next;
         if(key!=path_)return Select(data_.Get(),keys,point,effect);
-        if(!target_){if(effect)*effect=DROPEFFECT_NONE;return S_OK;}return target_->DragOver(keys,point,effect);
+        if(!target_){if(effect)*effect=DROPEFFECT_NONE;return S_OK;}
+        DesktopOperationScope operation(DesktopOperation::DropOver);return target_->DragOver(keys,point,effect);
     }
     HRESULT STDMETHODCALLTYPE DragLeave() override {Clear(true);return S_OK;}
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* data,DWORD keys,POINTL point,DWORD* effect) override {
@@ -1600,6 +1691,7 @@ public:
             if(effect)*effect=accepted?DROPEFFECT_MOVE:DROPEFFECT_NONE;
             Clear(true);return S_OK;
         }
+        DesktopOperationScope operation(DesktopOperation::DropCommit);
         const HRESULT result=target_?target_->Drop(data,keys,point,effect):S_OK;
         if(!target_&&effect)*effect=DROPEFFECT_NONE;Clear(false);PostMessageW(g_manager,WM_APP+12,0,0);return result;
     }
@@ -1656,12 +1748,18 @@ LRESULT CALLBACK KeyboardProc(int code,WPARAM wParam,LPARAM lParam) {
         const auto* key=reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
         const bool ctrl=(GetAsyncKeyState(VK_CONTROL)&0x8000)!=0;
         const bool nativeShortcut=key->vkCode==VK_DELETE||(ctrl&&(key->vkCode=='A'||key->vkCode=='C'||key->vkCode=='X'||key->vkCode=='D'||key->vkCode=='Z'||key->vkCode=='Y'));
-        if(nativeShortcut&&ForwardDesktopShortcut(SelectedVisualPaths(),key->vkCode)) {if(ctrl&&key->vkCode=='A'){for(auto& icon:g_visualIcons)icon.selected=true;PaintAll();}return 1;}
+        if(nativeShortcut||(ctrl&&key->vkCode=='V')) {
+            // A low-level keyboard hook must never enter Shell COM/RPC or paint.
+            if(g_manager&&g_nativeShortcuts.size()<32) {
+                g_nativeShortcuts.push_back({key->vkCode=='V'?std::vector<std::wstring>{}:SelectedVisualPaths(),key->vkCode});
+                if(PostMessageW(g_manager,WM_APP+37,0,0))return 1;
+                g_nativeShortcuts.pop_back();
+            }
+        }
         if(key->vkCode==VK_F2) {
             auto selected=std::find_if(g_visualIcons.begin(),g_visualIcons.end(),[](const auto& icon){return icon.selected;});
             if(selected!=g_visualIcons.end()) {PostMessageW(g_manager,WM_APP+14,0,reinterpret_cast<LPARAM>(new std::wstring(selected->path)));return 1;}
         }
-        if(ctrl&&key->vkCode=='V'&&ForwardDesktopShortcut({},key->vkCode))return 1;
     }
     return CallNextHookEx(g_keyboardHook,code,wParam,lParam);
 }
@@ -1682,6 +1780,7 @@ void CancelIconGesture(bool releaseCapture) {
     PaintAll();
 }
 void ShowShellMenu(HWND owner,const std::wstring& path,POINT screen) {
+    DesktopOperationScope operation(DesktopOperation::ContextMenu);
     PIDLIST_ABSOLUTE pidl=nullptr;ComPtr<IShellFolder> parent;PCUITEMID_CHILD child=nullptr;
     if(FAILED(SHParseDisplayName(path.c_str(),nullptr,&pidl,0,nullptr))||!pidl)return;
     if(SUCCEEDED(SHBindToParent(pidl,IID_PPV_ARGS(&parent),&child))) {
@@ -1731,7 +1830,7 @@ void BeginExternalShellDrag() {
     for(const auto& item:g_iconDragStart)paths.push_back(item.first);
     if(paths.empty())return;
     ComPtr<IDataObject> data;
-    const HRESULT create=CreateDesktopDataObject(paths,data.GetAddressOf());
+    const HRESULT create=[&]{DesktopOperationScope operation(DesktopOperation::DragData);return CreateDesktopDataObject(paths,data.GetAddressOf());}();
     if(FAILED(create)){db::LogF("[drag] desktop data object unavailable: 0x%08lx",static_cast<unsigned long>(create));return;}
     auto context=std::make_unique<ShellDragContext>();
     context->data=data;context->starts=g_iconDragStart;context->mouse=g_iconMouseStart;
@@ -1772,6 +1871,7 @@ std::unique_ptr<ShellDropOperation> BeginDesktopShellDrop(const std::vector<std:
     auto operation=std::make_unique<ShellDropOperation>();operation->data=std::move(data);operation->target=std::move(target);operation->point=point;operation->agreedEffect=effect;operation->paths=paths;return operation;
 }
 bool CompleteDesktopShellDrop(ShellDropOperation& operation) {
+    DesktopOperationScope scope(DesktopOperation::DropCommit);
     // Some Shell targets (notably Recycle Bin) accept the transfer but write
     // DROPEFFECT_NONE on return. The negotiated DragOver effect is the stable
     // result; only a failing HRESULT means the optimistic visual must revert.
@@ -1874,10 +1974,15 @@ void ShowPreparedSurface() {
 bool HideNativeDesktopAfterSurfaceIsReady() {
     if(!g_visible)return true;
     if(!IsWindow(g_host.listview))return false;
+    if(!ProtectDesktop(g_host.listview,g_background)) {
+        db::LogF("[protection] refused to hide Explorer: independent recovery unavailable");
+        return false;
+    }
     g_hiddenListview=g_host.listview;
-    ClaimHiddenDesktopListView(g_hiddenListview);
-    ShowWindow(g_hiddenListview,SW_HIDE);
-    if(IsWindowVisible(g_hiddenListview)) {
+    if(!ClaimHiddenDesktopListView(g_hiddenListview)) {
+        DisarmDesktopProtection();g_hiddenListview=nullptr;return false;
+    }
+    if(!ShowWindowAsync(g_hiddenListview,SW_HIDE)) {
         ReleaseHiddenDesktopListView(g_hiddenListview);
         g_hiddenListview=nullptr;
         return false;
@@ -1887,6 +1992,7 @@ bool HideNativeDesktopAfterSurfaceIsReady() {
 }
 bool MaintainNativeDesktopVisibility() {
     if(!g_visible||!g_nativeHidden)return true;
+    if(DesktopProtectionFailed())return false;
     if(!IsWindow(g_host.listview))return false;
     if(!IsWindowVisible(g_host.listview))return true;
     // Explorer may show its ListView again after Refresh. Revalidate our
@@ -1897,16 +2003,21 @@ bool MaintainNativeDesktopVisibility() {
 }
 bool Attach() {
     // Foreground changes only require ordering our window. Do not enumerate
-    // every Explorer child or synchronously query its ListView every 350 ms.
+    // every Explorer child or synchronously query its ListView every tick.
     if(IsWindow(g_background)&&IsWindow(g_host.listview)&&IsWindow(g_host.defviewParent)&&g_nativeHidden) {
         UpdateSurfaceVisibility();
         if(!MaintainNativeDesktopVisibility()){DestroyDecorations();return false;}
         return true;
     }
-    auto host=db::DiscoverDesktopHost();
+    auto host=db::DiscoverDesktopHost(false);
     if(!host.listview || !host.defviewParent){db::LogF("[canvas] attach deferred: desktop host unavailable");return false;}
     if(g_background && IsWindow(g_background) && g_host.listview==host.listview) {
         if(!g_visible||g_nativeHidden){UpdateSurfaceVisibility();return true;}
+        if(!g_snapshot.readable||g_snapshot.listview!=host.listview) {
+            DesktopSnapshot current;
+            if(!PollDesktop(current,true)||!current.readable||current.listview!=host.listview)return false;
+            g_snapshot=std::move(current);g_visualDirty=true;
+        }
         if(!PrimeSurface())return false;
         ShowPreparedSurface();
         // A hidden layered window can accept UpdateLayeredWindow without
@@ -1920,7 +2031,9 @@ bool Attach() {
     DestroyDecorations();g_host=host;
     RestoreLegacyMask(host.listview);RecoverBoxPositions();
     DesktopSnapshot initial;
-    if(!ReadDesktop(initial)||!initial.readable||initial.listview!=host.listview){
+    if(g_snapshot.readable&&g_snapshot.listview==host.listview)initial=g_snapshot;
+    else PollDesktop(initial,true);
+    if(!initial.readable||initial.listview!=host.listview){
         db::LogF("[canvas] attach deferred: desktop snapshot unavailable (%s)",db::ToUtf8(initial.error).c_str());
         return false;
     }
@@ -2282,6 +2395,14 @@ LRESULT CALLBACK DecorationProc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
     return DefWindowProcW(hwnd,message,wp,lp);
 }
 LRESULT CALLBACK ManagerProc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
+    if(message==WM_TIMER) {
+        DesktopProtectionHeartbeat();
+        if(g_visible&&DesktopProtectionFailed()) {
+            RestoreNativeDesktopNow();
+            db::LogF("[protection] entered safe mode; native desktop restored, use tray to show boxes again");
+            return 0;
+        }
+    }
     if(message==kFinishRenameMessage){if(g_edit==reinterpret_cast<HWND>(lp))FinishRename(true);return 0;}
     if(message==WM_APP+11){Rebuild();return 0;}
     if(message==WM_APP+13){DeleteSelection();return 0;}
@@ -2289,6 +2410,28 @@ LRESULT CALLBACK ManagerProc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
     if(message==WM_APP+15){std::unique_ptr<ShellDropOperation> operation(reinterpret_cast<ShellDropOperation*>(lp));if(operation)CompleteDesktopShellDrop(*operation);return 0;}
     if(message==WM_APP+16){if(PasteDesktopClipboard(g_background))PostMessageW(hwnd,WM_APP+12,0,0);return 0;}
     if(message==WM_APP+21){UpdateSurfaceVisibility();return 0;}
+    if(message==WM_APP+37) {
+        if(g_nativeShortcuts.empty())return 0;
+        auto request=std::move(g_nativeShortcuts.front());g_nativeShortcuts.pop_front();
+        if(ForwardDesktopShortcut(request.paths,request.key)) {
+            if(request.key=='A'){for(auto& icon:g_visualIcons)icon.selected=true;PaintAll();}
+            PostMessageW(hwnd,WM_APP+12,0,0);
+        }
+        return 0;
+    }
+    if(message==WM_APP+36){SetTimer(hwnd,8,30,nullptr);return 0;}
+    if(message==WM_TIMER&&wp==8) {
+        KillTimer(hwnd,8);
+        const bool changed=CollectReadyIcons();
+        if(changed&&g_visible&&!g_dragPreview&&!g_iconDragPreview)PaintWindow(g_background);
+        return 0;
+    }
+    if(message==WM_APP+32) {
+        PIDLIST_ABSOLUTE* items=nullptr;LONG event=0;
+        HANDLE notification=SHChangeNotification_Lock(reinterpret_cast<HANDLE>(wp),static_cast<DWORD>(lp),&items,&event);
+        if(notification){SHChangeNotification_Unlock(notification);PostMessageW(hwnd,WM_APP+12,0,0);}
+        return 0;
+    }
     if(message==WM_APP+12){
         // Explorer may commit a background-menu command (New, View size,
         // Refresh) after the menu closes. Poll briefly so the owned canvas
@@ -2311,6 +2454,12 @@ LRESULT CALLBACK ManagerProc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
         return g_drag||g_tabPending||g_marquee||g_iconDrag>=0||g_shellDrag||
             std::any_of(g_widgets.begin(),g_widgets.end(),[](const auto& w){return w->dragging||w->resizing;});
     };
+    if(message==WM_APP+35) {
+        if(gestureActive()||!g_visible)return 0;
+        Attach();DesktopSnapshot next;
+        if(PollDesktop(next)&&next.readable)ApplyDesktopSnapshot(std::move(next));
+        return 0;
+    }
     if(message==WM_TIMER&&wp==kLayoutSaveTimer) {
         if(!gestureActive())FinishQueuedLayoutSave(true);
         return 0;
@@ -2326,7 +2475,7 @@ LRESULT CALLBACK ManagerProc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
         if(gestureActive())return 0;
         --g_shellRefreshAttempts;
         DesktopSnapshot next;
-        if(PollDesktop(next)&&next.readable) {
+        if(PollDesktop(next,true)&&next.readable) {
             const bool forceRepaint=g_forceShellRepaint;
             g_forceShellRepaint=false;
             ApplyDesktopSnapshot(std::move(next),forceRepaint);
@@ -2370,17 +2519,37 @@ bool CreateCanvas(HINSTANCE instance,HWND,Layout* layout) {
     if(!g_manager)return false;
     g_keyboardHook=SetWindowsHookExW(WH_KEYBOARD_LL,KeyboardProc,instance,0);
     g_foregroundHook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,ForegroundProc,0,0,WINEVENT_OUTOFCONTEXT);
-    SetTimer(g_manager,1,350,nullptr);Attach();PollDesktop(g_snapshot);return true;
+    SetDesktopSessionNotification(g_manager);
+    PIDLIST_ABSOLUTE desktop=nullptr;
+    if(SUCCEEDED(SHGetSpecialFolderLocation(nullptr,CSIDL_DESKTOP,&desktop))) {
+        SHChangeNotifyEntry entry{desktop,FALSE};
+        g_shellNotify=SHChangeNotifyRegister(g_manager,SHCNRF_ShellLevel|SHCNRF_InterruptLevel|SHCNRF_NewDelivery,
+            SHCNE_CREATE|SHCNE_DELETE|SHCNE_MKDIR|SHCNE_RMDIR|SHCNE_RENAMEITEM|SHCNE_RENAMEFOLDER|SHCNE_UPDATEITEM|SHCNE_UPDATEDIR|SHCNE_ASSOCCHANGED,
+            WM_APP+32,1,&entry);
+        CoTaskMemFree(desktop);
+    }
+    SetTimer(g_manager,1,1000,nullptr);Attach();PollDesktop(g_snapshot,true);return true;
 }
 void DestroyCanvas() {
+    RestoreNativeDesktopNow();
+    StopDesktopSessionWorker();
+    StopIconWorker();g_nativeShortcuts.clear();
+    if(g_shellNotify){SHChangeNotifyDeregister(g_shellNotify);g_shellNotify=0;}
     FinishQueuedLayoutSave(true);
     g_forceShellRepaint=false;
     CancelDesktopMoves();DestroyDecorations();if(g_manager)DestroyWindow(g_manager);g_manager=nullptr;
     if(g_keyboardHook){UnhookWindowsHookEx(g_keyboardHook);g_keyboardHook=nullptr;}
     if(g_foregroundHook){UnhookWinEvent(g_foregroundHook);g_foregroundHook=nullptr;}
-    g_interactivePaintQueued=false;g_paintBuffers.clear();g_iconCache.clear();
+    g_interactivePaintQueued=false;g_paintBuffers.clear();g_iconCache.clear();g_placeholders.clear();
     if(g_editFont){DeleteObject(g_editFont);g_editFont=nullptr;}
     if(g_token){Gdiplus::GdiplusShutdown(g_token);g_token=0;}
+}
+void RestoreNativeDesktopNow() {
+    g_visible=false;
+    if(IsWindow(g_hiddenListview))ReleaseHiddenDesktopListView(g_hiddenListview);
+    DisarmDesktopProtection();g_hiddenListview=nullptr;g_nativeHidden=false;
+    if(IsWindow(g_background))ShowWindowAsync(g_background,SW_HIDE);
+    for(const auto& widget:g_widgets)if(IsWindow(widget->window))ShowWindowAsync(widget->window,SW_HIDE);
 }
 bool CanvasVisible(){return g_visible;}
 RECT NewNoteRect(const RECT& work,const RECT& settings,LONG offset) {
@@ -2465,18 +2634,19 @@ void HandleCanvasCommand(CanvasCommand command) {
     if(!g_layout)return;
     if(command==CanvasCommand::Toggle) {
         if(g_iconDrag>=0||g_marquee)CancelIconGesture();
-        g_visible=!g_visible;CancelDesktopMoves();g_pending=0;g_moves.clear();g_snapshot={};FinishRename(true);
+        g_visible=!g_visible;CancelDesktopMoves();g_pending=0;g_moves.clear();FinishRename(true);
         if(!g_visible) {
             if(g_background)ShowWindow(g_background,SW_HIDE);
             for(auto& d:g_decorations){if(IsWindow(d->header))ShowWindow(d->header,SW_HIDE);if(IsWindow(d->gripLeft))ShowWindow(d->gripLeft,SW_HIDE);if(IsWindow(d->grip))ShowWindow(d->grip,SW_HIDE);}
             for(auto& widget:g_widgets)if(IsWindow(widget->window))ShowWindow(widget->window,SW_HIDE);
             if(IsWindow(g_hiddenListview))ReleaseHiddenDesktopListView(g_hiddenListview);
+            DisarmDesktopProtection();
             g_hiddenListview=nullptr;g_nativeHidden=false;
         } else {
             // Attach prepares and proves the surface before it hides Explorer.
             // If discovery or painting fails, the native desktop stays visible.
-            if(!Attach()) {g_visible=false;return;}
-            DesktopSnapshot current;if(ReadDesktop(current)){g_snapshot=std::move(current);g_visualDirty=true;}
+            if(!Attach())return;
+            DesktopSnapshot current;if(PollDesktop(current,true)&&current.readable)ApplyDesktopSnapshot(std::move(current));
         }
         if(g_visible)PaintAll();
         UpdateSurfaceVisibility();

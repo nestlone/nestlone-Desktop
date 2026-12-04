@@ -135,7 +135,7 @@ void DumpWindowTree(int maxDepth) {
     LogF("[tree] ---- end ----");
 }
 
-HostInfo DiscoverDesktopHost() {
+HostInfo DiscoverDesktopHost(bool queryIconCount) {
     HostInfo info;
     info.progman = FindWindowW(L"Progman", nullptr);
     // 实测本机存在多个 SHELLDLL_DefView：远程桌面外壳 TscShellContainerClass 里也有一套，
@@ -168,8 +168,8 @@ HostInfo DiscoverDesktopHost() {
 
         DWORD_PTR res = 0;
         SetLastError(0);
-        LRESULT ok = SendMessageTimeoutW(info.listview, LVM_GETITEMCOUNT, 0, 0,
-                                         SMTO_ABORTIFHUNG | SMTO_NORMAL, 2000, &res);
+        LRESULT ok = queryIconCount?SendMessageTimeoutW(info.listview, LVM_GETITEMCOUNT, 0, 0,
+                                         SMTO_ABORTIFHUNG | SMTO_NORMAL, 300, &res):0;
         if (ok) {
             info.iconCount = (long long)res;  // 非 0 说明跨进程消息没被 UIPI 拦住
             info.iconCountErr = 0;

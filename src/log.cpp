@@ -2,11 +2,14 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <share.h>
+#include <mutex>
 
 namespace db {
 namespace {
 
 FILE* g_log = nullptr;
+std::mutex g_logMutex;
 
 std::wstring AppDataDir() {
     wchar_t buf[MAX_PATH] = {};
@@ -31,8 +34,9 @@ std::string ToUtf8(const std::wstring& w) {
 }
 
 void LogInit() {
+    std::lock_guard lock(g_logMutex);
     if (g_log) return;
-    _wfopen_s(&g_log, LogFilePath().c_str(), L"a, ccs=UTF-8");
+    g_log=_wfsopen(LogFilePath().c_str(),L"a, ccs=UTF-8",_SH_DENYNO);
     if (!g_log) return;
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -44,6 +48,7 @@ void LogInit() {
 }
 
 void LogClose() {
+    std::lock_guard lock(g_logMutex);
     if (g_log) {
         fclose(g_log);
         g_log = nullptr;
@@ -51,12 +56,14 @@ void LogClose() {
 }
 
 void LogLine(const std::wstring& s) {
+    std::lock_guard lock(g_logMutex);
     if (!g_log) return;
     fwprintf(g_log, L"%s\n", s.c_str());
     fflush(g_log);
 }
 
 void LogF(const char* fmt, ...) {
+    std::lock_guard lock(g_logMutex);
     if (!g_log) return;
     char buf[4096];
     va_list ap;

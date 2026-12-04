@@ -1,5 +1,6 @@
 #include "DesktopSession.h"
 #include "DesktopHost.h"
+#include "DesktopProtection.h"
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <exdisp.h>
@@ -12,6 +13,7 @@
 #include <memory>
 #include <algorithm>
 #include <cstdio>
+#include <condition_variable>
 #pragma comment(lib,"uuid.lib")
 using Microsoft::WRL::ComPtr;
 namespace nestlone {
@@ -34,6 +36,12 @@ bool View(ComPtr<IFolderView2>& view) {
 struct Worker {
     std::mutex mutex;
     bool running=false,ready=false;
+    bool started=false,pending=false,stopping=false;
+    ULONGLONG lastStarted=0;
+    ULONGLONG lastFinished=0;
+    HWND notification=nullptr;
+    HANDLE wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    ~Worker(){if(wake)CloseHandle(wake);}
     uint64_t requested=0,applied=0;
     std::vector<DesktopMove> moves;
     DesktopSnapshot result;
@@ -48,6 +56,7 @@ bool ShellBackgroundMenuAvailable() {
 }
 
 bool ShowShellBackgroundMenu(HWND owner, POINT screenPoint, bool* createBox) {
+    DesktopOperationScope operation(DesktopOperation::ContextMenu);
     if(createBox)*createBox=false;
     ComPtr<IShellView> view;
     if(!ShellView(view))return false;
@@ -82,6 +91,7 @@ bool ShowShellBackgroundMenu(HWND owner, POINT screenPoint, bool* createBox) {
     DestroyMenu(popup);return shown;
 }
 bool PasteDesktopClipboard(HWND owner) {
+    DesktopOperationScope operation(DesktopOperation::Shortcut);
     ComPtr<IShellView> view;ComPtr<IContextMenu> menu;
     if(!ShellView(view)||FAILED(view->GetItemObject(SVGIO_BACKGROUND,IID_PPV_ARGS(&menu))))return false;
     HMENU popup=CreatePopupMenu();if(!popup)return false;
@@ -116,7 +126,7 @@ bool ForwardShellContextMenuMessage(UINT message, WPARAM wParam, LPARAM lParam, 
 
 bool ReadDesktop(DesktopSnapshot& result) {
     result={};
-    auto host=db::DiscoverDesktopHost();
+    auto host=db::DiscoverDesktopHost(false);
     if(!host.listview){result.error=L"等待 Windows 桌面恢复";return false;}
     result.listview=host.listview;GetWindowThreadProcessId(host.listview,&result.process);
     ComPtr<IFolderView2> view;
@@ -157,7 +167,7 @@ bool ReadDesktop(DesktopSnapshot& result) {
     // Refresh can replace the Shell view while this COM enumeration is in
     // flight. Never publish a partial or mixed generation as a full desktop.
     int finalCount=0;
-    const auto currentHost=db::DiscoverDesktopHost();
+    const auto currentHost=db::DiscoverDesktopHost(false);
     if(result.entries.size()!=static_cast<size_t>(count)||
        FAILED(view->ItemCount(SVGIO_ALLVIEW,&finalCount))||finalCount!=count||
        currentHost.listview!=result.listview)return false;
@@ -196,6 +206,7 @@ HRESULT CreateDesktopDataObject(const std::vector<std::wstring>& paths,IDataObje
     CoTaskMemFree(parent);return result;
 }
 bool ForwardDesktopShortcut(const std::vector<std::wstring>& selectedPaths,UINT virtualKey) {
+    DesktopOperationScope operation(DesktopOperation::Shortcut);
     auto host=db::DiscoverDesktopHost();ComPtr<IFolderView2> view;ComPtr<IShellFolder> folder;
     if(!host.listview||!View(view)||FAILED(view->GetFolder(IID_PPV_ARGS(&folder))))return false;
     bool focused=false;int count=0;
@@ -239,18 +250,43 @@ uint64_t QueueDesktopMoves(const std::vector<DesktopMove>& moves) {
     std::lock_guard<std::mutex> lock(state->mutex);
     state->moves=moves;return ++state->requested;
 }
+void SetDesktopSessionNotification(HWND window) {
+    if(state->stopping)state=std::make_shared<Worker>();
+    std::lock_guard lock(state->mutex);state->notification=window;
+}
 void CancelDesktopMoves() {QueueDesktopMoves({});}
-bool PollDesktop(DesktopSnapshot& output) {
+bool PollDesktop(DesktopSnapshot& output,bool urgent) {
+    if(state->stopping)state=std::make_shared<Worker>();
     auto worker=state;bool updated=false;
+    if(!worker->wake)return false;
+    bool launch=false;
     {
         std::lock_guard<std::mutex> lock(worker->mutex);
         if(worker->ready){output=std::move(worker->result);worker->ready=false;updated=true;}
         if(worker->running)return updated;
-        worker->running=true;
+        const ULONGLONG now=GetTickCount64();
+        const bool positioning=worker->requested!=worker->applied&&!worker->moves.empty();
+        if(!positioning&&worker->lastFinished&&now-worker->lastFinished<(urgent?80u:1500u))return updated;
+        worker->running=true;worker->pending=true;worker->lastStarted=now;
+        launch=!worker->started;worker->started=true;
     }
-    std::thread([worker] {
+    try {if(launch)std::thread([worker] {
         HRESULT com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+        for(;;) {
+        const DWORD signaled=MsgWaitForMultipleObjects(1,&worker->wake,FALSE,INFINITE,QS_ALLINPUT);
+        if(signaled==WAIT_OBJECT_0+1) {
+            MSG message{};while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}
+            continue;
+        }
+        if(signaled==WAIT_FAILED)break;
+        {
+            std::lock_guard lock(worker->mutex);
+            if(worker->stopping)break;
+            if(!worker->pending)continue;
+            worker->pending=false;
+        }
         DesktopSnapshot next;
+        try {
         if(SUCCEEDED(com)) {
             uint64_t generation=0,previous=0;std::vector<DesktopMove> moves;
             {std::lock_guard<std::mutex> lock(worker->mutex);generation=worker->requested;previous=worker->applied;moves=worker->moves;}
@@ -261,7 +297,7 @@ bool PollDesktop(DesktopSnapshot& output) {
                     ComPtr<IFolderView2> view;ComPtr<IShellFolder> folder;
                     if(View(view))view->GetFolder(IID_PPV_ARGS(&folder));
                     for(const auto& move:moves) {
-                        {std::lock_guard<std::mutex> lock(worker->mutex);if(worker->requested!=generation)break;}
+                        {std::lock_guard<std::mutex> lock(worker->mutex);if(worker->stopping||worker->requested!=generation)break;}
                         auto found=std::find_if(next.entries.begin(),next.entries.end(),[&](const auto& e){return _wcsicmp(e.path.c_str(),move.path.c_str())==0;});
                         if(found==next.entries.end() || !view || !folder)continue;
                         // Verify the index still refers to the same Shell item immediately
@@ -292,21 +328,38 @@ bool PollDesktop(DesktopSnapshot& output) {
             }
             next.applied=generation;
             {std::lock_guard<std::mutex> lock(worker->mutex);worker->applied=generation;}
-            CoUninitialize();
         } else next.error=L"无法初始化桌面 Shell 服务";
-        {std::lock_guard<std::mutex> lock(worker->mutex);worker->result=std::move(next);worker->ready=true;worker->running=false;}
-    }).detach();
+        } catch(...) {next={};next.error=L"桌面服务暂时不可用，保留当前显示";}
+        HWND notify=nullptr;
+        {std::lock_guard<std::mutex> lock(worker->mutex);worker->result=std::move(next);worker->ready=true;worker->running=false;worker->lastFinished=GetTickCount64();if(!worker->stopping)notify=worker->notification;}
+        if(notify)PostMessageW(notify,WM_APP+35,0,0);
+        }
+        if(SUCCEEDED(com))CoUninitialize();
+    }).detach();}
+    catch(...) {
+        std::lock_guard lock(worker->mutex);worker->running=false;worker->pending=false;worker->started=false;
+        worker->result={};worker->result.error=L"无法启动桌面后台服务，保留原生桌面";worker->ready=true;
+    }
+    SetEvent(worker->wake);
     return updated;
 }
-void ClaimHiddenDesktopListView(HWND listview) {
-    if(listview)SetPropW(listview,hiddenLease,reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(GetCurrentProcessId())));
+void StopDesktopSessionWorker() {
+    auto worker=state;
+    {std::lock_guard lock(worker->mutex);worker->stopping=true;worker->moves.clear();worker->notification=nullptr;++worker->requested;}
+    if(worker->wake)SetEvent(worker->wake);
 }
-void ReleaseHiddenDesktopListView(HWND listview) {
+bool ClaimHiddenDesktopListView(HWND listview) {
+    return listview&&SetPropW(listview,hiddenLease,reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(GetCurrentProcessId())))&&
+        reinterpret_cast<ULONG_PTR>(GetPropW(listview,hiddenLease))==GetCurrentProcessId();
+}
+void ReleaseHiddenDesktopListView(HWND listview,DWORD expectedOwner) {
     if(!listview)return;
-    ShowWindow(listview,SW_SHOWNOACTIVATE);RemovePropW(listview,hiddenLease);
+    if(!expectedOwner)expectedOwner=GetCurrentProcessId();
+    if(reinterpret_cast<ULONG_PTR>(GetPropW(listview,hiddenLease))!=expectedOwner)return;
+    if(ShowWindowAsync(listview,SW_SHOWNOACTIVATE)&&reinterpret_cast<ULONG_PTR>(GetPropW(listview,hiddenLease))==expectedOwner)RemovePropW(listview,hiddenLease);
 }
 bool RestoreHiddenDesktopListView() {
-    auto host=db::DiscoverDesktopHost();
+    auto host=db::DiscoverDesktopHost(false);
     if(!host.listview)return false;
     HWND listview=host.listview;
     DWORD owner=static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(GetPropW(listview,hiddenLease)));
@@ -315,7 +368,7 @@ bool RestoreHiddenDesktopListView() {
     bool dead=process?WaitForSingleObject(process,0)==WAIT_OBJECT_0:GetLastError()==ERROR_INVALID_PARAMETER;
     if(process)CloseHandle(process);
     if(!dead)return false;
-    ReleaseHiddenDesktopListView(listview);return true;
+    ReleaseHiddenDesktopListView(listview,owner);return true;
 }
 void RestoreLegacyMask(HWND listview) {
     DWORD owner=static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(GetPropW(listview,lease)));
@@ -333,7 +386,10 @@ int DesktopRecovery(const wchar_t* args) {
     HANDLE ready=OpenEventW(EVENT_MODIFY_STATE,FALSE,name.c_str());if(ready){SetEvent(ready);CloseHandle(ready);}
     WaitForSingleObject(process,INFINITE);CloseHandle(process);
     HWND hwnd=reinterpret_cast<HWND>(static_cast<ULONG_PTR>(raw));DWORD actual=0;GetWindowThreadProcessId(hwnd,&actual);
-    if(actual==pid)RestoreLegacyMask(hwnd);
+    if(actual==pid) {
+        RestoreLegacyMask(hwnd);
+        if(reinterpret_cast<ULONG_PTR>(GetPropW(hwnd,hiddenLease))==owner)ReleaseHiddenDesktopListView(hwnd,owner);
+    }
     return 0;
 }
 }

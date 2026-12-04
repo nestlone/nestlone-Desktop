@@ -48,12 +48,14 @@ bool PasteDesktopClipboard(HWND owner);
 bool ForwardShellContextMenuMessage(UINT message, WPARAM wParam, LPARAM lParam, LRESULT* result);
 // Coalesced requests are handled on a COM worker, never on the painting thread.
 uint64_t QueueDesktopMoves(const std::vector<DesktopMove>& moves);
-bool PollDesktop(DesktopSnapshot& result);
+bool PollDesktop(DesktopSnapshot& result,bool urgent=false);
+void StopDesktopSessionWorker();
+void SetDesktopSessionNotification(HWND window);
 void CancelDesktopMoves();
 void RestoreLegacyMask(HWND listview);
 bool RestoreHiddenDesktopListView();
-void ClaimHiddenDesktopListView(HWND listview);
-void ReleaseHiddenDesktopListView(HWND listview);
-// Only for old recovery subprocess command lines, no new helper is launched.
+bool ClaimHiddenDesktopListView(HWND listview);
+void ReleaseHiddenDesktopListView(HWND listview,DWORD expectedOwner=0);
+// Legacy command-line compatibility; new helpers live in DesktopProtection.
 int DesktopRecovery(const wchar_t* arguments);
 }

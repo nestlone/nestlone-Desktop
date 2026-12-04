@@ -23,9 +23,36 @@ public:
     HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA**) override {return OLE_E_ADVISENOTSUPPORTED;}
 };
 int main() {
+    int argumentCount=0;LPWSTR* arguments=CommandLineToArgvW(GetCommandLineW(),&argumentCount);
+    if(arguments&&argumentCount>1) {
+        std::wstring line=arguments[1];for(int i=2;i<argumentCount;++i)line+=L" "+std::wstring(arguments[i]);
+        if(wcscmp(arguments[1],L"--desktop-guard")==0){LocalFree(arguments);return nestlone::DesktopGuard(line.c_str());}
+        if(wcscmp(arguments[1],L"--guard-test-owner")==0){LocalFree(arguments);return nestlone::DesktopProtectionTestOwner(line.c_str());}
+        if(wcscmp(arguments[1],L"--guard-check-only")==0){LocalFree(arguments);return nestlone::RunDesktopProtectionChecks()?0:1;}
+    }
+    if(arguments)LocalFree(arguments);
+    const bool recoveryPassed=nestlone::RunDesktopProtectionChecks();
     Gdiplus::GdiplusStartupInput input;ULONG_PTR token=0;
     if(Gdiplus::GdiplusStartup(&token,&input,nullptr)!=Gdiplus::Ok)return 1;
     int failures=0;auto check=[&](bool ok,const char* text){printf("%s %s\n",ok?"PASS":"FAIL",text);if(!ok)++failures;};
+    check(recoveryPassed,"independent recovery handles forced exit and a hung owner without touching Explorer");
+    {
+        const HWND originalManager=nestlone::g_manager;
+        nestlone::g_manager=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,-30000,-30000,8,8,nullptr,nullptr,nullptr,nullptr);
+        nestlone::g_iconWorker=std::make_shared<nestlone::IconWorker>(); // Simulate a decoder that never answers.
+        auto placeholder=nestlone::LoadIconImage(L"::async-decoder-test",32);
+        nestlone::LoadIconImage(L"::async-decoder-test",32);
+        check(placeholder&&nestlone::g_iconWorker->pending.size()==1&&nestlone::g_iconWorker->jobs.size()==1,
+            "a stalled icon decoder returns a placeholder immediately and deduplicates queued requests");
+        nestlone::VisualIcon visual;visual.path=L"::async-decoder-test";visual.size=32;visual.image=placeholder;
+        nestlone::g_visualIcons={visual};
+        auto completed=std::make_shared<Gdiplus::Bitmap>(32,32,PixelFormat32bppPARGB);
+        nestlone::g_iconWorker->ready[L"32:::async-decoder-test"]=completed;
+        check(nestlone::CollectReadyIcons()&&nestlone::g_visualIcons[0].image==completed&&
+            nestlone::g_iconWorker->pending.empty(),"completed background icons replace only the cached image without rebuilding layout");
+        nestlone::StopIconWorker();nestlone::ReleaseVisualIcons();nestlone::g_iconCache.clear();
+        DestroyWindow(nestlone::g_manager);nestlone::g_manager=originalManager;
+    }
     check(nestlone::RunTodoRegressionChecks(),"todo persistence, due scheduling, manual dismissal and restart recovery");
     nestlone::Layout layout;nestlone::Box box;box.rect={20,20,300,220};box.title=L"Native";layout.boxes.push_back(box);
     std::vector<DWORD> low(320*240),high(low.size()),withItems(low.size());
@@ -460,5 +487,6 @@ int main() {
     nestlone::CloseSettings();
     widgets.widgets.clear();nestlone::SyncWidgets();check(nestlone::g_widgets.empty()&&!IsWindow(firstWidget)&&nestlone::g_paintBuffers.empty(),"clear removes component HWNDs and cached buffers");
     DestroyWindow(normal);DestroyWindow(background);DestroyWindow(host);nestlone::g_background=nullptr;nestlone::g_host={};nestlone::g_layout=nullptr;
+    nestlone::StopIconWorker();nestlone::g_iconCache.clear();nestlone::g_placeholders.clear();
     Gdiplus::GdiplusShutdown(token);return failures?1:0;
 }

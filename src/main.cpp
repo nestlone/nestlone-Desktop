@@ -11,6 +11,7 @@
 #include "LocalApi.h"
 #include "DesktopItems.h"
 #include "DesktopSession.h"
+#include "DesktopProtection.h"
 #include "resource.h"
 #include "log.h"
 
@@ -45,11 +46,13 @@ LRESULT CALLBACK ControlProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         }
         return 0;
     case WM_DESTROY:
+        nestlone::RestoreNativeDesktopNow();
         nestlone::CloseSettings();
         nestlone::ShutdownLocalApi();
         nestlone::ShutdownTodos();
         nestlone::SaveLayout(g_layout);
         nestlone::DestroyCanvas();
+        nestlone::ShutdownDesktopProtection();
         nestlone::TrayRemove(hwnd);
         PostQuitMessage(0);
         return 0;
@@ -59,6 +62,7 @@ LRESULT CALLBACK ControlProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
+    if(wcsncmp(arguments,L"--desktop-guard ",16)==0)return nestlone::DesktopGuard(arguments);
     if(wcsncmp(arguments,L"--restore-desktop ",18)==0)return nestlone::DesktopRecovery(arguments);
     g_mutex = CreateMutexW(nullptr, TRUE, kMutex);
     if (!g_mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -101,7 +105,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     }
 
     nestlone::InitializeTodos(g_control);
-    db::HostInfo host = db::DiscoverDesktopHost();
+    db::HostInfo host = db::DiscoverDesktopHost(false);
     nestlone::RestoreHiddenDesktopListView();
     db::LogHostInfo(host);
     HWND canvasParent = host.wallpaperWorker ? host.wallpaperWorker : GetDesktopWindow();
